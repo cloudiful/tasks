@@ -220,6 +220,7 @@ retention loop over the terminal tasks of a queue.
 
 ```rust
 let deleted = queue.delete(task_id).await?;
+let deleted_ids = queue.delete_many(&task_ids).await?;
 let pruned = queue
     .prune_terminal(TaskStatus::Succeeded, Duration::from_secs(7 * 24 * 60 * 60), 100)
     .await?;
@@ -227,10 +228,17 @@ let pruned = queue
 
 `delete` deletes exactly one terminal task of the queue and reports
 `false` for an absent or out-of-scope task. A task that is still active is
-refused with `InvalidTaskState`. `prune_terminal` deletes the oldest tasks of
+refused with `InvalidTaskState`. `delete_many` deletes a batch of terminal
+tasks by their exact identifiers and returns the identifiers of the deleted
+tasks, sorted. It holds at most 512 identifiers, deletes a duplicate identifier
+once and omits an identifier that is absent or belongs to another namespace or
+another queue, so a repeated deletion is harmless. The present tasks of the
+batch are locked in identifier order before their status is read: a task that
+is still active refuses the whole batch with `InvalidTaskState` and no task of
+the batch is deleted then. `prune_terminal` deletes the oldest tasks of
 one terminal status whose `finished_at` is older than the given age, up to the
-limit of 1 through 1000. Both operations lock the task rows, so they never
-delete a task that a concurrent retry or claim reactivated.
+limit of 1 through 1000. All three operations lock the task rows, so they
+never delete a task that a concurrent retry or claim reactivated.
 
 A retention loop is started explicitly and is the only automatic cleanup entry
 point:
@@ -261,7 +269,10 @@ or with a worker.
 The ages above are examples, not library defaults. Deletion is permanent: the
 payload, the result and the attempt history disappear, a deleted failure cannot
 be retried, a later `get` reports `None`, and the freed idempotency key can
-create a new task. The queue scope is not an authorization boundary; the caller
+create a new task. `delete_many_in` runs inside the transaction of the caller:
+its deletions are durable only after the caller commits, and a rollback of the
+caller restores the deleted rows together with their attempt history. The
+queue scope is not an authorization boundary; the caller
 owns authorization and any application record that references a deleted task
 must tolerate the missing task.
 
@@ -271,7 +282,8 @@ Every mutating operation has a variant that runs inside the transaction of the
 caller: `enqueue_in`, `claim_in`, `renew_in`, `report_progress_in`,
 `complete_in`, `fail_in`, `request_cancel_in`, `request_pause_in`, `resume_in`,
 `park_paused_in`, `release_in`, `retry_failed_in`, `delete_in`,
-`prune_terminal_in`, `recover_expired_in` and `recover_expired_by_id_in`.
+`delete_many_in`, `prune_terminal_in`, `recover_expired_in` and
+`recover_expired_by_id_in`.
 
 ```rust
 use sea_orm::TransactionTrait;

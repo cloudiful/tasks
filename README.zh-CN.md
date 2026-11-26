@@ -187,14 +187,20 @@ queue.release(claim.attempt(), "worker-1").await?;
 
 ```rust
 let deleted = queue.delete(task_id).await?;
+let deleted_ids = queue.delete_many(&task_ids).await?;
 let pruned = queue
     .prune_terminal(TaskStatus::Succeeded, Duration::from_secs(7 * 24 * 60 * 60), 100)
     .await?;
 ```
 
 `delete` 只删除该队列中的一个终态任务；任务不存在或不在队列范围内时返回
-`false`，仍在活动的任务返回 `InvalidTaskState`。`prune_terminal` 删除某个终态状态中
-`finished_at` 早于给定年龄的最旧任务，数量上限为 1 至 1000。两个操作都会锁定任务行，
+`false`，仍在活动的任务返回 `InvalidTaskState`。`delete_many` 按精确的标识符批量
+删除终态任务，并返回已删除任务的标识符（已排序）。它最多接受 512 个标识符，
+重复的标识符只删除一次；不存在或不属于本命名空间、本队列的标识符会被忽略，
+因此重复删除是无害的。批次中存在的任务会先按标识符顺序锁定再读取状态：仍在活动的
+任务会让整批操作返回 `InvalidTaskState`，此时批次中没有任何任务被删除。
+`prune_terminal` 删除某个终态状态中
+`finished_at` 早于给定年龄的最旧任务，数量上限为 1 至 1000。三个操作都会锁定任务行，
 因此不会删除被并发重试或领取重新激活的任务。
 
 保留循环必须显式启动，并且是唯一的自动清理入口：
@@ -221,16 +227,17 @@ let runner = tokio::spawn({
 
 上面的年龄只是示例，不是库默认值。删除是永久的：载荷、结果和尝试历史都会消失，
 被删除的失败任务不能重试，之后的 `get` 返回 `None`，释放的幂等键可以创建新任务。
-队列范围不是授权边界；调用方负责授权，任何引用已删除任务的应用记录都必须容忍任务
-不存在。
+`delete_many_in` 在调用方事务中运行：只有调用方提交之后删除才持久化，调用方回滚
+会连同尝试历史一起恢复被删除的行。队列范围不是授权边界；调用方负责授权，
+任何引用已删除任务的应用记录都必须容忍任务不存在。
 
 ### 事务 API
 
 每个写操作都有一个在调用方事务中运行的变体：`enqueue_in`、`claim_in`、
 `renew_in`、`report_progress_in`、`complete_in`、`fail_in`、
 `request_cancel_in`、`request_pause_in`、`resume_in`、`park_paused_in`、
-`release_in`、`retry_failed_in`、`delete_in`、`prune_terminal_in`、
-`recover_expired_in` 和 `recover_expired_by_id_in`。
+`release_in`、`retry_failed_in`、`delete_in`、`delete_many_in`、
+`prune_terminal_in`、`recover_expired_in` 和 `recover_expired_by_id_in`。
 
 ```rust
 use sea_orm::TransactionTrait;
