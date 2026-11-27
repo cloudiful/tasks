@@ -6,20 +6,20 @@
 //! deterministic request specification, not the order of the keys of the
 //! payload.
 
-use sea_orm::sea_query::OnConflict;
-use sea_orm::{
-    ActiveValue::{NotSet, Set},
-    ColumnTrait, ConnectionTrait, DbErr, EntityTrait, QueryFilter,
-};
+use sea_orm::ConnectionTrait;
 use serde_json::Value;
+use std::collections::HashMap;
 use std::time::Duration;
 use time::format_description::StaticFormatDescription;
+use time::format_description::well_known::Rfc3339;
 use time::macros::format_description;
 use time::{OffsetDateTime, UtcOffset};
+use uuid::Uuid;
 
-use crate::entity::task as task_entity;
 use crate::error::{Error, Result};
-use crate::model::{EnqueueOutcome, EnqueueRequest, Namespace, QueueName, RetryPolicy, TaskId};
+use crate::model::{
+    EnqueueOutcome, EnqueueRequest, Namespace, QueueName, RetryPolicy, Task, TaskId,
+};
 use crate::store;
 
 /// Canonical representation of an availability timestamp in the persisted
@@ -57,105 +57,154 @@ pub fn canonical_request_spec(request: &EnqueueRequest) -> Result<String> {
         .expect("a request specification is serializable"))
 }
 
-/// Enqueues a task and resolves its idempotency key.
+/// Enqueues a set of tasks and resolves their idempotency keys.
 ///
 /// The insert and the wake up notification belong to the transaction of the
 /// caller, so the notification is only delivered when that transaction
-/// commits.
-pub(crate) async fn enqueue_task<C: ConnectionTrait>(
+/// commits. The notification is sent once, and only when the set created at
+/// least one task.
+///
+/// The result holds one entry per request, in the order of the requests. A
+/// request whose key already exists with the same specification resolves to
+/// the existing task, a request whose key exists with another specification
+/// is an idempotency conflict.
+pub(crate) async fn enqueue_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    request: &EnqueueRequest,
-) -> Result<EnqueueOutcome> {
-    let spec = canonical_request_spec(request)?;
-    let spec_value = serde_json::from_str::<Value>(&spec).map_err(|error| Error::Validation {
-        field: "request",
-        reason: format!("the request specification is not valid json: {error}"),
-    })?;
-    let task_id = TaskId::new();
-    let mut insert = task_entity::Entity::insert(active_task(
-        task_id,
-        namespace,
-        queue,
-        request,
-        spec_value.clone(),
-    ));
-    if request.idempotency_key().is_some() {
-        insert = insert.on_conflict(
-            OnConflict::columns([
-                task_entity::Column::Namespace,
-                task_entity::Column::Queue,
-                task_entity::Column::IdempotencyKey,
-            ])
-            .target_cond_where(task_entity::Column::IdempotencyKey.is_not_null())
-            .do_nothing()
-            .to_owned(),
-        );
+    requests: &[EnqueueRequest],
+) -> Result<Vec<Result<EnqueueOutcome>>> {
+    if requests.is_empty() {
+        return Ok(Vec::new());
     }
 
-    match insert.exec_with_returning(connection).await {
-        Ok(task) => {
-            let task = store::task_from_model(task)?;
-            store::notify_ready(connection).await?;
-            return Ok(EnqueueOutcome::Created(task));
+    let mut specifications = Vec::with_capacity(requests.len());
+    let mut identifiers = Vec::with_capacity(requests.len());
+    let mut set = Vec::with_capacity(requests.len());
+    // The payload is transported as its own JSON array, so a JSON null stays a
+    // jsonb null element instead of becoming SQL NULL through a recordset.
+    let mut payloads = Vec::with_capacity(requests.len());
+    for request in requests {
+        let specification = canonical_request_spec(request)?;
+        let value =
+            serde_json::from_str::<Value>(&specification).map_err(|error| Error::Validation {
+                field: "request",
+                reason: format!("the request specification is not valid json: {error}"),
+            })?;
+        let identifier = TaskId::new();
+        specifications.push(value.clone());
+        identifiers.push(identifier);
+        set.push(request_set(request, identifier, &value)?);
+        payloads.push(request.payload().clone());
+    }
+
+    let rows = store::insert_tasks(connection, namespace, queue, &set, &payloads).await?;
+    let mut created: HashMap<Uuid, Task> = HashMap::with_capacity(rows.len());
+    for task in rows {
+        created.insert(task.id().as_uuid(), task);
+    }
+
+    if !created.is_empty() {
+        store::notify_ready(connection).await?;
+    }
+
+    // The requests that were not created carry an idempotency key that already
+    // exists. Their tasks are read in one statement.
+    let mut keys = Vec::new();
+    for (index, request) in requests.iter().enumerate() {
+        if created.contains_key(&identifiers[index].as_uuid()) {
+            continue;
         }
-        Err(DbErr::RecordNotFound(_) | DbErr::RecordNotInserted) => {}
-        Err(error) => return Err(error.into()),
+        if let Some(key) = request.idempotency_key() {
+            keys.push(key.to_owned());
+        }
     }
+    let existing = if keys.is_empty() {
+        Vec::new()
+    } else {
+        store::tasks_by_idempotency_keys_with_spec(connection, namespace, queue, &keys).await?
+    };
+    let existing: HashMap<String, (Task, Value)> = existing
+        .into_iter()
+        .filter_map(|(task, specification)| {
+            let key = task.idempotency_key()?.to_owned();
+            Some((key, (task, specification)))
+        })
+        .collect();
 
-    let key = request.idempotency_key().ok_or(Error::NotFound)?.to_owned();
-    let existing = task_entity::Entity::find()
-        .filter(task_entity::Column::Namespace.eq(namespace.as_str()))
-        .filter(task_entity::Column::Queue.eq(queue.as_str()))
-        .filter(task_entity::Column::IdempotencyKey.eq(key.as_str()))
-        .one(connection)
-        .await?
-        .ok_or(Error::NotFound)?;
-
-    if existing.request_spec != spec_value {
-        return Err(Error::IdempotencyConflict { key });
+    let mut outcomes = Vec::with_capacity(requests.len());
+    for (index, request) in requests.iter().enumerate() {
+        if let Some(task) = created.get(&identifiers[index].as_uuid()) {
+            outcomes.push(Ok(EnqueueOutcome::Created(task.clone())));
+            continue;
+        }
+        let key = match request.idempotency_key() {
+            Some(key) => key.to_owned(),
+            None => {
+                outcomes.push(Err(Error::NotFound));
+                continue;
+            }
+        };
+        // The lookup does not consume the entry: a collection may name the
+        // same key more than once, and every request of that key resolves
+        // against the task of the key.
+        let Some((task, specification)) = existing.get(&key) else {
+            outcomes.push(Err(Error::NotFound));
+            continue;
+        };
+        if *specification != specifications[index] {
+            outcomes.push(Err(Error::IdempotencyConflict { key }));
+            continue;
+        }
+        outcomes.push(Ok(EnqueueOutcome::Existing(task.clone())));
     }
-
-    Ok(EnqueueOutcome::Existing(store::task_from_model(existing)?))
+    Ok(outcomes)
 }
 
-fn active_task(
-    task_id: TaskId,
-    namespace: &Namespace,
-    queue: &QueueName,
-    request: &EnqueueRequest,
-    spec: Value,
-) -> task_entity::ActiveModel {
-    task_entity::ActiveModel {
-        id: Set(task_id.as_uuid()),
-        namespace: Set(namespace.as_str().to_owned()),
-        queue: Set(queue.as_str().to_owned()),
-        kind: Set(request.kind().as_str().to_owned()),
-        payload: Set(request.payload().clone()),
-        result: Set(None),
-        status: Set("queued".to_owned()),
-        priority: Set(request.priority()),
-        available_at: match request.available_at() {
-            Some(available_at) => Set(available_at),
-            None => NotSet,
+/// The set representation of one request.
+fn request_set(request: &EnqueueRequest, task_id: TaskId, specification: &Value) -> Result<Value> {
+    let available_at =
+        match request.available_at() {
+            Some(available_at) => Value::String(available_at.format(&Rfc3339).map_err(
+                |error| Error::Validation {
+                    field: "available_at",
+                    reason: format!("the timestamp cannot be represented: {error}"),
+                },
+            )?),
+            None => Value::Null,
+        };
+    let mut entry = serde_json::Map::new();
+    entry.insert(
+        "id".to_owned(),
+        Value::String(task_id.as_uuid().to_string()),
+    );
+    entry.insert(
+        "kind".to_owned(),
+        Value::String(request.kind().as_str().to_owned()),
+    );
+    entry.insert("priority".to_owned(), Value::from(request.priority()));
+    entry.insert("available_at".to_owned(), available_at);
+    entry.insert(
+        "idempotency_key".to_owned(),
+        match request.idempotency_key() {
+            Some(key) => Value::String(key.to_owned()),
+            None => Value::Null,
         },
-        created_at: NotSet,
-        updated_at: NotSet,
-        idempotency_key: Set(request.idempotency_key().map(str::to_owned)),
-        request_spec: Set(spec),
-        attempt_count: NotSet,
-        max_attempts: Set(i32::try_from(request.retry_policy().max_attempts()).unwrap_or(i32::MAX)),
-        retry_initial_delay_ns: Set(duration_nanos(request.retry_policy().initial_delay())),
-        retry_max_delay_ns: Set(duration_nanos(request.retry_policy().max_delay())),
-        cancel_requested_at: NotSet,
-        finished_at: NotSet,
-        terminal_reason: NotSet,
-        pause_state: NotSet,
-        pause_generation: NotSet,
-        paused_attempts: NotSet,
-        released_attempts: NotSet,
-    }
+    );
+    entry.insert("request_spec".to_owned(), specification.clone());
+    entry.insert(
+        "max_attempts".to_owned(),
+        Value::from(request.retry_policy().max_attempts()),
+    );
+    entry.insert(
+        "retry_initial_delay_ns".to_owned(),
+        Value::from(duration_nanos(request.retry_policy().initial_delay())),
+    );
+    entry.insert(
+        "retry_max_delay_ns".to_owned(),
+        Value::from(duration_nanos(request.retry_policy().max_delay())),
+    );
+    Ok(Value::Object(entry))
 }
 
 fn available_at_value(available_at: Option<OffsetDateTime>) -> Result<Value> {

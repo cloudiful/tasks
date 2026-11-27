@@ -59,13 +59,14 @@ pub use crate::handler::{HandlerError, Outcome, TaskContext, TaskHandler};
 pub use crate::idempotency::canonical_request_spec;
 pub use crate::migrate::{MigrationOutcome, SchemaInfo, check_schema, migrate};
 pub use crate::model::{
-    Attempt, AttemptId, AttemptStatus, Claim, EnqueueOutcome, EnqueueRequest, Failure,
-    FencingToken, ListCursor, Namespace, ProgressUpdate, QueueName, RetryPolicy, Task, TaskId,
-    TaskKind, TaskPauseState, TaskStatus,
+    Attempt, AttemptId, AttemptStatus, Claim, ClaimRequest, Completion, EnqueueOutcome,
+    EnqueueRequest, Failure, FailureReport, FencingToken, ListCursor, Namespace, ProgressReport,
+    ProgressUpdate, QueueName, RecoveryRequest, RetryPolicy, RetryRequest, Task, TaskId, TaskKind,
+    TaskPauseState, TaskStatus,
 };
 pub use crate::queue::{
     MAX_ACTIVITY_LEASE_GRACE, MAX_ATTEMPT_LIMIT, MAX_LIST_LIMIT, MAX_RECOVERY_LIMIT,
-    MAX_TASK_BATCH_SIZE, Queue, QueuePolicy,
+    MAX_TASK_COLLECTION_SIZE, Queue, QueuePolicy,
 };
 pub use crate::retention::{MAX_RETENTION_LIMIT, RetentionConfig};
 pub use crate::transaction::TaskTransaction;

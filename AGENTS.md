@@ -29,13 +29,54 @@ The library never creates a database. The application supplies the connection
 and owns the database; the library owns the schema `cloudiful_tasks` inside it.
 Never reset a shared project database.
 
+## Execution protocol of a collection of attempts
+
+Every write of an attempt takes a set of attempts and reports one outcome per
+attempt, in the order of the attempts: `renew`, `park_paused`, `release`,
+`complete`, `fail` and `report_progress` and their `_in` variants. The public
+request values of `src/model.rs` are `Completion<'a> { attempt, result }`,
+`FailureReport<'a> { attempt, failure }` and `ProgressReport<'a> { attempt,
+report }`; they borrow the attempt and the value they carry.
+
+- The outer error is a validation, a schema, an instance, a migration or a
+  database failure of the whole collection. The inner error is the refusal of
+  one attempt: `Error::NotFound` for an attempt of an absent or out-of-scope
+  task, `Error::LeaseLost` for an attempt that lost its lease, its fencing
+  token or its worker and `Error::PauseGenerationMismatch` for a park of an
+  attempt whose task moved on. One refused attempt never discards the healthy
+  attempts of the same collection and an infrastructure failure still aborts
+  the whole transaction.
+- A write addresses every attempt once, so a collection that names the same
+  attempt twice is refused with `Error::Validation` before any database work.
+  Different attempts of the same task may appear in one collection.
+- `MAX_TASK_COLLECTION_SIZE` (512) bounds the attempts of one collection.
+- The collection locks the tasks of its attempts for update in identifier order
+  and then the attempts in identifier order, so two collections of the same
+  queue take their locks in the same order. The statement of the operation
+  checks the task, the attempt, the fencing token, the lease and the scope of
+  every attempt again, and only the valid rows are written.
+- The statements live in `sql/store_renew_attempts.sql`,
+  `sql/store_report_progress_attempts.sql`, `sql/store_complete_attempts.sql`,
+  `sql/store_fail_attempts.sql`, `sql/store_park_paused_attempts.sql` and
+  `sql/store_release_attempts.sql`. The payload of an attempt is carried as a
+  JSON array that is paired with the writes by its position, so one statement
+  writes the whole collection and no collection operation waits for a
+  statement per attempt.
+- Every write of a collection takes the same path, also a collection of one
+  attempt. There is no shorter path that writes an attempt without the locks
+  of its task, so a write never holds the lock of an attempt without the lock
+  of its task and two collections of the same task never deadlock.
+- The payload of a progress report is built by `src/progress.rs`, the module
+  owns the stored representation of a report and no longer writes an attempt
+  on its own.
+
 ## Transaction variants
 
 Every mutating queue operation has a variant that takes the transaction of the
 caller: `enqueue_in`, `claim_in`, `renew_in`, `report_progress_in`,
 `complete_in`, `fail_in`, `request_cancel_in`, `request_pause_in`, `resume_in`,
-`park_paused_in`, `release_in`, `retry_failed_in`, `recover_expired_in` and
-`recover_expired_by_id_in`.
+`park_paused_in`, `release_in`, `retry_failed_in`, `delete_in`,
+`prune_terminal_in` and `recover_expired_in`.
 
 The variant takes a `&mut sea_orm::DatabaseTransaction` or a
 `&mut sea_orm::sqlx::Transaction<'_, Postgres>`.
@@ -58,23 +99,74 @@ The variant takes a `&mut sea_orm::DatabaseTransaction` or a
 
 ## Scoped reads and batch locks
 
-`get_in`, `get_many_in` and `attempts_in` read in the transaction of the caller
-without a row lock. `lock_task_in` locks one task row for update and reports
-`Error::NotFound` for an absent or out-of-scope task. `has_live_attempts_in`
-locks every distinct task of its batch for share in identifier order, requires
-every candidate to be present and then reports whether a running attempt has an
-unexpired lease; an unknown task is refused, never reported as `false`.
+Every task of the library is addressed through a collection. `get` and `get_in`
+read a set of identifiers in the transaction of the caller without a row lock.
+`lock_in` locks the present tasks of a set for update in identifier order and
+omits an absent or out-of-scope task, exactly like `get`. `attempts` and
+`attempts_in` read the attempts of a set of tasks as one flat result that is
+ordered by task id and then by the history of the attempt, at most
+`MAX_ATTEMPT_LIMIT` attempts per task. `has_live_attempts_in` locks every
+distinct task of its set for share in identifier order, requires every candidate
+to be present and then reports whether a running attempt has an unexpired
+lease; an unknown task is refused, never reported as `false`.
 
-`MAX_TASK_BATCH_SIZE` (512) bounds the identifiers of one batch before any
-database work. Duplicate identifiers are accepted and read or locked once, and
-results are ordered by task id. The shared and update locks last until the
+`MAX_TASK_COLLECTION_SIZE` (512) bounds the identifiers of one collection before
+any database work. Duplicate identifiers are accepted and read or locked once,
+and results are ordered by task id. The shared and update locks last until the
 caller ends its transaction, so they block claim, recovery and terminal writers
 of those tasks.
 
-`recover_expired_by_id` and `recover_expired_by_id_in` reuse
-`sql/store_recover_expired.sql` with one optional target identifier. The
-ordinary recovery binds `None`; the addressed form binds one target with a limit
-of one and never falls back to another task.
+Every public collection method validates its raw input before it begins or
+borrows a transaction, verifies the schema instance or issues a statement. The
+bound counts the raw collection, so a duplicate or a repeated idempotency key
+never reduces it; a refusal of that bound is an outer `Error::Validation`.
+
+A caller that requires every identifier of a set to be present checks its own
+requirements and maps an absent task to `Error::NotFound` before its business
+writes, because the read of a set omits an absent task.
+
+`RecoveryRequest` names the largest number of attempts a pass may seal and,
+optionally, the tasks it may touch. The pass reuses
+`sql/store_recover_expired.sql` with an optional set of target identifiers. An
+unrestricted pass binds `None`; a restricted pass binds the set and never falls
+back to another task.
+
+## Management transitions
+
+`request_cancel`, `request_pause`, `resume` and `retry_failed` take a set of
+identifiers and report one outcome per identifier, in the order of the
+identifiers.
+
+- The outer error is a validation, a schema, an instance, a migration or a
+  database failure of the whole set. The inner error is the refusal of one
+  task: `Error::NotFound` for an absent or out-of-scope task and
+  `Error::InvalidTaskState` for a task whose state blocks the transition.
+- A management write addresses every identifier once, so a set that names the
+  same task twice is refused with `Error::Validation`. A read or a delete set
+  accepts a duplicate identifier and reads or deletes it once.
+- A self-committing management write runs in one explicit transaction from
+  `begin` through the instance verification, the ordered task locks, the
+  classification, the update and the commit; an outer failure rolls the whole
+  transaction back. The borrowed `_in` variant runs the same helper on the
+  caller transaction and never begins, commits or rolls it back.
+- A transition locks the present tasks of the set for update in identifier
+  order before it updates them, so two sets of the same queue take their locks
+  in the same order. The lock also carries the state that the transition
+  refuses, so the refusal of a task needs no second round trip.
+- `request_pause` and `resume` take the queue advisory lock once for the whole
+  set. `request_cancel` takes no queue lock, exactly like the single task
+  cancellation of the earlier API.
+- `retry_failed` takes `&[RetryRequest]`, and every request grants its own
+  number of additional attempts. The identifiers and the additional attempts
+  are paired by their position in `sql/store_retry_failed_tasks.sql`.
+- A `resume` that actually makes a queued task claimable and a successful
+  `retry_failed` that queues a failed task send `cloudiful_tasks_ready` once for
+  the whole collection, in the same transaction as the update. A no-op, an
+  already unpaused task, an absent or refused-only set, an empty set and a
+  resume of a running task alone notify nothing; a mixed set notifies once when
+  at least one task genuinely becomes runnable. The decision reads the locked
+  before-state and the applied rows, never the requested identifiers. A
+  borrowed `_in` variant notifies only when the caller commits.
 
 ## Cooperative pause
 
@@ -82,7 +174,8 @@ of one and never falls back to another task.
 is not a `TaskStatus` variant. A queued task can be paused and stays nonterminal
 and unclaimable. A running task enters `Pausing` until its attempt parks.
 
-- `request_pause` locks the queue advisory lock and updates the task only. A
+- `request_pause` locks the queue advisory lock and updates the tasks of the
+  set only. A
   queued task is paused at once; a running task keeps its lease and heartbeat.
   A repeated request keeps the generation, a terminal task is refused.
 - `park_paused` locks the task and then the attempt, like complete and fail.
@@ -92,7 +185,9 @@ and unclaimable. A running task enters `Pausing` until its attempt parks.
   requested before the park wins.
 - `resume` clears `pausing`/`paused` without revoking the lease and without
   changing `available_at` or the attempt history. It does not advance the
-  generation. A terminal task is refused.
+  generation. A terminal task is refused. A resume that clears a queued paused
+  task wakes the workers once for the collection, in its own transaction; a
+  resume of a running task alone sends no wake up.
 - An attempt captures the task pause generation at claim. `TaskContext::
   pause_requested` is true only for its own task id while the state is pausing
   or paused and the task generation exceeds the captured one, so a resume
@@ -108,8 +203,9 @@ and unclaimable. A running task enters `Pausing` until its attempt parks.
 
 `release` and `release_in` hand the task of a stopped worker back to the queue.
 The queue has no configured worker identity, so the caller supplies its own
-execution identity as an explicit parameter, next to the attempt:
-`release(attempt, worker_id)` and `release_in(transaction, attempt, worker_id)`.
+execution identity as an explicit parameter, next to the set of attempts:
+`release(attempts, worker_id)` and `release_in(transaction, attempts,
+worker_id)`. The identity applies to every attempt of the collection.
 
 - The identity of the caller is matched against the worker of the attempt
   independently: it is never derived from the attempt itself. The attempt must
@@ -161,26 +257,59 @@ attempt, fencing token and a sealed `succeeded`, `failed`, `cancelled`,
 terminal; an unsealed signal uses the normal failure write and a lost lease
 never touches a newer attempt.
 
-## Addressed claims
+## Enqueue and the idempotency rules of a collection
 
-`claim_by_id` and `claim_by_id_in` claim exactly one task of the queue, chosen
-by its identifier.
+`enqueue` takes a set of requests and reports one outcome per request, in the
+order of the requests. The outcome of a request is `Created`, `Existing` or an
+`IdempotencyConflict`; the refusal of one request never discards the healthy
+requests of the same collection.
 
-- An addressed claim never falls back to another task. A target that is
+- A collection may name the same key more than once. The earliest request of a
+  key is its candidate: the insert of the collection creates the task of that
+  key once, every request of the key resolves against the task of the key and a
+  request with a different specification reports an `IdempotencyConflict`.
+- The resolution of a key is a lookup that does not consume the entry of the
+  key, so a collection that names the same key more than once resolves every
+  request of that key and never reports an outer `NotFound`.
+- The raw request length is bounded before any database work: `enqueue` and
+  `enqueue_in` refuse more than `MAX_TASK_COLLECTION_SIZE` requests with an
+  outer `Error::Validation` before they begin or borrow a transaction, before
+  the instance verification and before any statement. A repeated key does not
+  reduce the raw length.
+- The payload is opaque and is stored exactly as sent. `store_insert_tasks.sql`
+  transports the payloads as their own `jsonb` array and pairs them with the
+  request rowset by ordinality, so a JSON null payload stays a jsonb null and
+  is never converted to SQL NULL. Only the optional columns that use absence
+  (`available_at`, `idempotency_key`) stay SQL NULL. A completion result and a
+  failure error use the same distinction: an absent value is SQL NULL and
+  `Some(Value::Null)` is a jsonb null.
+- The wake up notification is sent once and only when the collection created
+  at least one task.
+
+## Claims
+
+`ClaimRequest` names the worker, the largest number of tasks the claim may take
+and, optionally, the tasks it may claim. `claim` and `claim_in` return the
+claimed tasks.
+
+- A restricted claim never falls back to another task. A target that is
   absent, of another namespace or queue, terminal, not ready, already running
-  or locked by another transaction reports `None` and changes nothing.
-- An addressed claim shares the statement and the lease, attempt and fencing
-  mechanics of the ordinary claim: `sql/store_claim.sql` takes the target as
-  an optional bind, `src/store.rs::claim_task` takes an optional `TaskId` and
-  the private `claim_on` helper of `src/queue.rs` forwards `None` or `Some`.
-- An addressed claim bypasses the order of the queue, never the rules of the
-  queue. The decision which task is eligible stays with the caller, together
-  with the locks that guard that decision.
+  or locked by another transaction is skipped, and an empty set claims nothing.
+- The claim shares the lease, attempt and fencing mechanics of the queue:
+  `sql/store_claim_tasks.sql` takes the target set as an optional bind,
+  `src/store.rs::claim_tasks` takes an optional set of identifiers and the
+  private `claim_on` helper of `src/queue.rs` forwards `None` or `Some`.
+- The limit of a claim is between 1 and `MAX_TASK_COLLECTION_SIZE`. The
+  concurrency limit of the queue is respected under the queue advisory lock and
+  `READ COMMITTED`, exactly like the single task claim of the earlier API.
+- The decision which task is eligible stays with the caller, together with the
+  locks that guard that decision.
 
 ## Activity read
 
-`active_tasks_in` and `active_task_in` read the active tasks of one kind in the
-transaction of the caller.
+`active_tasks_in` reads the active tasks of one kind in the transaction of the
+caller. A set of identifiers narrows the read to those tasks; an empty set
+reads nothing.
 
 - A task is active when its status is `queued`, `running` or
   `cancel_requested`, or when it holds a running attempt whose
@@ -190,9 +319,9 @@ transaction of the caller.
   `MAX_ACTIVITY_LEASE_GRACE` (one hour).
 - The read is scoped to the namespace and the queue of the queue handle and to
   the given kind. The payload stays opaque and the result is ordered by task
-  id. `active_task_in` reports an absent or out-of-scope task as
-  `Error::NotFound` and a task of the scope that is not active as `None`.
-- The read is complete or it fails. More than `MAX_TASK_BATCH_SIZE` (512)
+  id. A narrowed read reports an absent or out-of-scope task as
+  `Error::NotFound` and omits a task of another kind.
+- The read is complete or it fails. More than `MAX_TASK_COLLECTION_SIZE` (512)
   matching tasks are refused with `Error::Validation` instead of truncated, so
   a caller never treats a partial result as an absence of activity. An empty
   result is a complete result.
@@ -201,9 +330,10 @@ transaction of the caller.
   kind from appearing between the read and a later write. A caller that needs
   that exclusion must lock the business identities of the task itself, in a
   consistent order, and must not use this read as a substitute.
-- The statements live in `sql/store_active_tasks_of_kind.sql` and
-  `sql/store_active_task_of_kind.sql` and run on the connection of the caller
-  through the private adapter of `src/transaction.rs`.
+- The statement lives in `sql/store_active_tasks_of_kind.sql` and runs on the
+  connection of the caller through the private adapter of
+  `src/transaction.rs`. The scope of a narrowed read is checked by
+  `sql/store_task_ids_in_scope.sql` before the activity is read.
 
 ## Tests
 
@@ -220,6 +350,42 @@ The unit suite does not validate PostgreSQL: the schema, the SQL statements,
 the isolation, the leases, the pause and the recovery budgets, the worker
 lifecycle and the migration ledger against a real database are not covered by
 an automated test.
+
+## The background traffic of a worker
+
+The heartbeat, the cancellation poll, the recovery pass and the final seal
+checks of a worker take their connections from the pool of the caller. They
+share the lock `RunContext::background`, so the background traffic of a worker
+uses at most one connection at a time and the heartbeat of a worker is never
+starved by the background traffic of its own worker.
+
+- The heartbeat takes the lock first, the cancellation poll and the recovery
+  pass skip their cycle when the lock is busy.
+- A final seal check never queues on the background lock. It takes the
+  admission with `try_lock`, retries after a short slice and gives up at the
+  absolute deadline of its own attempt; an attempt whose admission never
+  becomes available is conservatively revoked. A queued swarm of seal checks
+  therefore cannot flood the mutex ahead of the heartbeat.
+- An acquired seal query is bounded by the shorter of the remaining authority
+  of its attempt and one `background_cycle_limit`, and it releases the
+  admission before the caller changes the registry.
+- The pool of the caller needs the capacity of the running handlers and one
+  connection for the background traffic. A pool that cannot serve the
+  background traffic starves the heartbeat, and a starved heartbeat loses the
+  lease of a healthy attempt.
+
+The local authority of an attempt is conservative and monotonic. The claim
+stamps its boundary before the queue call, so the boundary never includes the
+pool checkout, the statement, the commit or the response latency; a claim that
+returns after its boundary starts no handler. A renewal stamps its boundary
+before its queue call and never uses the time after the response. The
+cancellation poll and the recovery pass release the background lock within
+`background_cycle_limit`, and the heartbeat releases it before the final seal
+checks. An expired attempt is revoked before any sibling is checked, and every
+remaining seal check runs as an independent task bounded by the absolute
+deadline of its own attempt, so a stalled or later sibling never delays an
+earlier boundary. The seal tasks of one renewal run as concurrently spawned
+checks over the shared admission, never as a serial await of the siblings.
 
 ## Rules
 

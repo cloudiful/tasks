@@ -1,4 +1,4 @@
--- Requests the cooperative pause of one task.
+-- Requests the cooperative pause of a set of tasks.
 --
 -- A queued task is paused at once without an attempt, a running task enters
 -- the pausing state until its attempt parks. A task that is already paused or
@@ -11,7 +11,7 @@ SET pause_state = CASE
     END,
     pause_generation = pause_generation + 1,
     updated_at = clock_timestamp()
-WHERE id = $3
+WHERE id = ANY($3::uuid[])
   AND namespace = $1
   AND queue = $2
   AND status IN ('queued', 'running')

@@ -23,8 +23,8 @@ use crate::entity::{
 use crate::error::{Error, Result};
 use crate::migrate::SCHEMA_NAME;
 use crate::model::{
-    Attempt, AttemptId, AttemptStatus, Failure, FencingToken, ListCursor, Namespace,
-    ProgressUpdate, QueueName, Task, TaskId, TaskKind, TaskPauseState, TaskStatus,
+    Attempt, AttemptId, AttemptStatus, FencingToken, ListCursor, Namespace, ProgressUpdate,
+    QueueName, Task, TaskId, TaskKind, TaskPauseState, TaskStatus,
 };
 use crate::queue::QueuePolicy;
 use crate::retention::RetentionAges;
@@ -36,29 +36,29 @@ const QUEUE_POLICY_SET: &str = include_str!("../sql/store_queue_policy_set.sql")
 const QUEUE_POLICY_COUNT: &str = include_str!("../sql/store_queue_policy_count.sql");
 const TRANSACTION_ISOLATION: &str = include_str!("../sql/store_queue_policy_isolation.sql");
 const ATTEMPT_SEALED: &str = include_str!("../sql/store_attempt_sealed.sql");
-const TASK_EXISTS: &str = include_str!("../sql/store_task_exists.sql");
-const LOCK_ATTEMPT: &str = include_str!("../sql/store_lock_attempt.sql");
-const LOCK_TASK: &str = include_str!("../sql/store_lock_task.sql");
+const LOCK_ATTEMPTS_BY_IDS: &str = include_str!("../sql/store_lock_attempts_by_ids.sql");
 const LOCK_TASK_IDS: &str = include_str!("../sql/store_lock_task_ids.sql");
-const LOCK_TASK_ATTEMPT: &str = include_str!("../sql/store_lock_task_attempt.sql");
+const LOCK_TASKS_BY_IDS: &str = include_str!("../sql/store_lock_tasks_by_ids.sql");
 const NOTIFY_READY: &str = include_str!("../sql/store_notify_ready.sql");
 const GET_TASKS_BY_IDS: &str = include_str!("../sql/store_get_tasks_by_ids.sql");
+const TASKS_BY_IDEMPOTENCY_KEYS: &str = include_str!("../sql/store_tasks_by_idempotency_keys.sql");
+const INSERT_TASKS: &str = include_str!("../sql/store_insert_tasks.sql");
+const TASK_IDS_IN_SCOPE: &str = include_str!("../sql/store_task_ids_in_scope.sql");
 const HAS_LIVE_ATTEMPTS: &str = include_str!("../sql/store_has_live_attempts.sql");
 const ACTIVE_TASKS_OF_KIND: &str = include_str!("../sql/store_active_tasks_of_kind.sql");
-const ACTIVE_TASK_OF_KIND: &str = include_str!("../sql/store_active_task_of_kind.sql");
-const CLAIM: &str = include_str!("../sql/store_claim.sql");
-const RENEW: &str = include_str!("../sql/store_renew.sql");
-const COMPLETE: &str = include_str!("../sql/store_complete.sql");
-const FAIL: &str = include_str!("../sql/store_fail.sql");
-const CANCEL: &str = include_str!("../sql/store_cancel.sql");
-const RETRY_FAILED: &str = include_str!("../sql/store_retry_failed.sql");
-const PAUSE_TASK: &str = include_str!("../sql/store_pause_task.sql");
-const RESUME_TASK: &str = include_str!("../sql/store_resume_task.sql");
-const PARK_PAUSED: &str = include_str!("../sql/store_park_paused.sql");
-const RELEASE: &str = include_str!("../sql/store_release.sql");
-const ATTEMPT_RELEASED: &str = include_str!("../sql/store_attempt_released.sql");
+const ATTEMPTS_BY_TASK_IDS: &str = include_str!("../sql/store_attempts_by_task_ids.sql");
+const CLAIM_TASKS: &str = include_str!("../sql/store_claim_tasks.sql");
+const RENEW_ATTEMPTS: &str = include_str!("../sql/store_renew_attempts.sql");
+const REPORT_PROGRESS_ATTEMPTS: &str = include_str!("../sql/store_report_progress_attempts.sql");
+const COMPLETE_ATTEMPTS: &str = include_str!("../sql/store_complete_attempts.sql");
+const FAIL_ATTEMPTS: &str = include_str!("../sql/store_fail_attempts.sql");
+const CANCEL_TASKS: &str = include_str!("../sql/store_cancel_tasks.sql");
+const RETRY_FAILED_TASKS: &str = include_str!("../sql/store_retry_failed_tasks.sql");
+const PAUSE_TASKS: &str = include_str!("../sql/store_pause_tasks.sql");
+const RESUME_TASKS: &str = include_str!("../sql/store_resume_tasks.sql");
+const PARK_PAUSED_ATTEMPTS: &str = include_str!("../sql/store_park_paused_attempts.sql");
+const RELEASE_ATTEMPTS: &str = include_str!("../sql/store_release_attempts.sql");
 const RECOVER_EXPIRED: &str = include_str!("../sql/store_recover_expired.sql");
-const DELETE_TERMINAL: &str = include_str!("../sql/store_delete_terminal.sql");
 const LOCK_DELETE_TASK_IDS: &str = include_str!("../sql/store_lock_delete_task_ids.sql");
 const DELETE_TASKS_BY_IDS: &str = include_str!("../sql/store_delete_tasks_by_ids.sql");
 const PRUNE_TERMINAL: &str = include_str!("../sql/store_prune_terminal.sql");
@@ -230,104 +230,239 @@ pub(crate) async fn attempt_is_sealed<C: ConnectionTrait>(
 /// inside that range.
 pub(crate) const MAX_ADDITIONAL_ATTEMPTS: u32 = i32::MAX as u32;
 
-/// The error of an operation whose lease guard did not match.
-pub(crate) async fn lease_failure<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Error {
-    let exists = fetch_scalar::<bool>(
-        connection,
-        sql::statement(
-            TASK_EXISTS,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                task_id.as_uuid().into(),
-            ],
-        ),
-    )
-    .await
-    .unwrap_or(None)
-    .unwrap_or(false);
-    if exists {
-        Error::LeaseLost {
-            task_id: task_id.as_uuid(),
+/// A locked attempt of the queue.
+///
+/// The row was locked for update, so the state of the attempt cannot change
+/// while the transaction of the caller is open.
+pub(crate) struct LockedAttempt {
+    /// The identifier of the attempt.
+    pub id: Uuid,
+    /// The task of the attempt.
+    pub task_id: Uuid,
+    /// The fencing token of the attempt.
+    pub fencing_token: Uuid,
+    /// The worker that owns the attempt.
+    pub worker_id: String,
+    /// The status of the attempt.
+    pub status: String,
+}
+
+/// A write of one attempt of a collection.
+///
+/// The write names the attempt, its task and the fencing token that the
+/// caller captured. The statement of the operation checks them again.
+pub(crate) struct AttemptWrite {
+    /// The identifier of the attempt.
+    pub attempt_id: Uuid,
+    /// The task of the attempt.
+    pub task_id: Uuid,
+    /// The fencing token of the attempt.
+    pub fencing_token: Uuid,
+}
+
+impl AttemptWrite {
+    /// Builds the write of an attempt.
+    pub(crate) fn new(attempt: &Attempt) -> Self {
+        Self {
+            attempt_id: attempt.id().as_uuid(),
+            task_id: attempt.task_id().as_uuid(),
+            fencing_token: attempt.fencing_token().as_uuid(),
         }
-    } else {
-        Error::NotFound
     }
 }
 
-/// Locks the attempt of a lease guarded operation.
+/// Locks the attempts of a set for update.
 ///
-/// The lock is taken before the lease of the attempt is checked, so that the
-/// check uses the clock of the database after a lock wait. The caller keeps
-/// the lock until the end of its transaction.
-pub(crate) async fn lock_attempt<C: ConnectionTrait>(
+/// The rows are locked in identifier order, so two sets of the same queue take
+/// their locks in the same order. An attempt of a task that is absent or that
+/// belongs to another namespace or another queue is not part of the result.
+pub(crate) async fn lock_attempts_by_ids<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    attempt: &Attempt,
-) -> Result<()> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            LOCK_ATTEMPT,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-            ],
-        ))
-        .await?
-        .ok_or_else(|| Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        })?;
-    lock_outcome(&row, attempt)
-}
-
-/// Locks the task and the attempt of a lease guarded operation.
-///
-/// The task is locked before the attempt, so that all operations of a task
-/// take its locks in the same order. The caller keeps the locks until the end
-/// of its transaction.
-pub(crate) async fn lock_task_attempt<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-) -> Result<()> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            LOCK_TASK_ATTEMPT,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-            ],
-        ))
-        .await?
-        .ok_or_else(|| Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        })?;
-    lock_outcome(&row, attempt)
-}
-
-fn lock_outcome(row: &QueryResult, attempt: &Attempt) -> Result<()> {
-    let task_found = row.try_get_by::<Option<i64>, usize>(0)?.unwrap_or_default();
-    let attempt_found = row.try_get_by::<Option<i64>, usize>(1)?.unwrap_or_default();
-    match (task_found, attempt_found) {
-        (0, _) => Err(Error::NotFound),
-        (_, 0) => Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        }),
-        _ => Ok(()),
+    attempt_ids: &[Uuid],
+) -> Result<Vec<LockedAttempt>> {
+    if attempt_ids.is_empty() {
+        return Ok(Vec::new());
     }
+    let rows = connection
+        .query_all_raw(sql::statement(
+            LOCK_ATTEMPTS_BY_IDS,
+            vec![
+                uuid_array(attempt_ids),
+                namespace.as_str().into(),
+                queue.as_str().into(),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok(LockedAttempt {
+                id: row.try_get::<Uuid>("", "id")?,
+                task_id: row.try_get::<Uuid>("", "task_id")?,
+                fencing_token: row.try_get::<Uuid>("", "fencing_token")?,
+                worker_id: row.try_get::<String>("", "worker_id")?,
+                status: row.try_get::<String>("", "status")?,
+            })
+        })
+        .collect()
+}
+
+/// Renews the leases of a set of attempts.
+///
+/// The statement renews only the attempts that still run, that carry the
+/// fencing token of the caller and whose lease did not expire.
+pub(crate) async fn renew_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+    lease_ttl: Duration,
+) -> Result<Vec<(Uuid, OffsetDateTime)>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            RENEW_ATTEMPTS,
+            vec![
+                attempt_ids,
+                task_ids,
+                fences,
+                duration_millis(lease_ttl).into(),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| {
+            Ok((
+                row.try_get::<Uuid>("", "id")?,
+                row.try_get::<OffsetDateTime>("", "lease_expires_at")?,
+            ))
+        })
+        .collect()
+}
+
+/// Writes the progress reports of a set of attempts.
+///
+/// The payloads are paired with the writes by their position.
+pub(crate) async fn report_progress_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+    payloads: &[Value],
+) -> Result<Vec<Uuid>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            REPORT_PROGRESS_ATTEMPTS,
+            vec![
+                attempt_ids,
+                task_ids,
+                fences,
+                SeaValue::Json(Some(Box::new(Value::Array(payloads.to_vec())))),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| row.try_get::<Uuid>("", "id").map_err(Error::from))
+        .collect()
+}
+
+/// Completes a set of attempts.
+///
+/// The result holds the task of every attempt that was completed.
+pub(crate) async fn complete_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+    payloads: &[Value],
+) -> Result<Vec<(Uuid, Task)>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            COMPLETE_ATTEMPTS,
+            vec![
+                attempt_ids,
+                task_ids,
+                fences,
+                SeaValue::Json(Some(Box::new(Value::Array(payloads.to_vec())))),
+            ],
+        ))
+        .await?;
+    rows.into_iter().map(task_and_attempt).collect()
+}
+
+/// Fails a set of attempts.
+///
+/// The result holds the task of every attempt that was failed.
+pub(crate) async fn fail_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+    payloads: &[Value],
+) -> Result<Vec<(Uuid, Task)>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            FAIL_ATTEMPTS,
+            vec![
+                attempt_ids,
+                task_ids,
+                fences,
+                SeaValue::Json(Some(Box::new(Value::Array(payloads.to_vec())))),
+            ],
+        ))
+        .await?;
+    rows.into_iter().map(task_and_attempt).collect()
+}
+
+/// Seals a set of attempts as parked pause checkpoints.
+///
+/// The result holds the task of every attempt that was parked.
+pub(crate) async fn park_paused_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+) -> Result<Vec<(Uuid, Task)>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            PARK_PAUSED_ATTEMPTS,
+            vec![attempt_ids, task_ids, fences],
+        ))
+        .await?;
+    rows.into_iter().map(task_and_attempt).collect()
+}
+
+/// Releases a set of attempts without spending their failure budget.
+///
+/// The identity of the caller is matched against the worker of the attempt,
+/// it is never derived from the attempt itself.
+pub(crate) async fn release_attempts<C: ConnectionTrait>(
+    connection: &C,
+    writes: &[AttemptWrite],
+    worker_id: &str,
+) -> Result<Vec<(Uuid, Task)>> {
+    let (attempt_ids, task_ids, fences) = write_arrays(writes);
+    let rows = connection
+        .query_all_raw(sql::statement(
+            RELEASE_ATTEMPTS,
+            vec![attempt_ids, task_ids, fences, worker_id.into()],
+        ))
+        .await?;
+    rows.into_iter().map(task_and_attempt).collect()
+}
+
+/// Reads the task and the attempt of a row of a task update.
+fn task_and_attempt(row: QueryResult) -> Result<(Uuid, Task)> {
+    let attempt_id = row.try_get::<Uuid>("", "attempt_id")?;
+    let task = task_from_model(task_entity::Model::from_query_result(&row, "")?)?;
+    Ok((attempt_id, task))
+}
+
+/// The identifier arrays of a set of writes.
+fn write_arrays(writes: &[AttemptWrite]) -> (SeaValue, SeaValue, SeaValue) {
+    let attempt_ids: Vec<Uuid> = writes.iter().map(|write| write.attempt_id).collect();
+    let task_ids: Vec<Uuid> = writes.iter().map(|write| write.task_id).collect();
+    let fences: Vec<Uuid> = writes.iter().map(|write| write.fencing_token).collect();
+    (
+        uuid_array(&attempt_ids),
+        uuid_array(&task_ids),
+        uuid_array(&fences),
+    )
 }
 
 /// Notifies the workers that a task is ready.
@@ -338,59 +473,139 @@ pub(crate) async fn notify_ready<C: ConnectionTrait>(connection: &C) -> Result<(
     Ok(())
 }
 
-/// Reads one task of the queue.
-pub(crate) async fn task_by_id<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Option<Task>> {
-    let row = task_entity::Entity::find_by_id(task_id.as_uuid())
-        .filter(task_entity::Column::Namespace.eq(namespace.as_str()))
-        .filter(task_entity::Column::Queue.eq(queue.as_str()))
-        .one(connection)
-        .await?;
-    row.map(task_from_model).transpose()
-}
-
-/// Reads one task of the queue by its idempotency key.
+/// Reads the tasks of the queue that carry one of the given idempotency keys.
 ///
-/// The read is scoped to the namespace and the queue of the caller. A missing
-/// key, or a key of another namespace or queue, yields `None`.
-pub(crate) async fn task_by_idempotency_key<C: ConnectionTrait>(
+/// The read is scoped to the namespace and the queue of the caller and matches
+/// the exact keys. A missing key, or a key of another namespace or queue, is
+/// not part of the result.
+pub(crate) async fn tasks_by_idempotency_keys<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    idempotency_key: &str,
-) -> Result<Option<Task>> {
-    let row = task_entity::Entity::find()
-        .filter(task_entity::Column::Namespace.eq(namespace.as_str()))
-        .filter(task_entity::Column::Queue.eq(queue.as_str()))
-        .filter(task_entity::Column::IdempotencyKey.eq(idempotency_key))
-        .one(connection)
-        .await?;
-    row.map(task_from_model).transpose()
-}
-
-/// Locks one task of the queue for update.
-pub(crate) async fn lock_task<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Task> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            LOCK_TASK,
+    idempotency_keys: &[String],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            TASKS_BY_IDEMPOTENCY_KEYS,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
-                task_id.as_uuid().into(),
+                text_array(idempotency_keys),
             ],
         ))
-        .await?
-        .ok_or(Error::NotFound)?;
-    task_from_model(task_entity::Model::from_query_result(&row, "")?)
+        .await?;
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
+}
+
+/// Reads the tasks of the queue that carry one of the given idempotency keys.
+///
+/// The read is scoped to the namespace and the queue of the caller and matches
+/// the exact keys. A missing key, or a key of another namespace or queue, is
+/// not part of the result. The stored request specification is read with the
+/// task, so a caller can compare it with a request.
+pub(crate) async fn tasks_by_idempotency_keys_with_spec<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    idempotency_keys: &[String],
+) -> Result<Vec<(Task, Value)>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            TASKS_BY_IDEMPOTENCY_KEYS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                text_array(idempotency_keys),
+            ],
+        ))
+        .await?;
+    let mut tasks = Vec::with_capacity(rows.len());
+    for row in &rows {
+        let specification = row.try_get_by::<Value, &str>("request_spec")?;
+        let task = task_from_model(task_entity::Model::from_query_result(row, "")?)?;
+        tasks.push((task, specification));
+    }
+    Ok(tasks)
+}
+
+/// Inserts a set of tasks of the queue.
+///
+/// The requests are bound as one set, so the whole batch is one statement. A
+/// request with an idempotency key that already exists is not inserted.
+pub(crate) async fn insert_tasks<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    set: &[Value],
+    payloads: &[Value],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            INSERT_TASKS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                SeaValue::Json(Some(Box::new(Value::Array(set.to_vec())))),
+                SeaValue::Json(Some(Box::new(Value::Array(payloads.to_vec())))),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
+}
+
+/// Reads the identifiers of the tasks of the scope that are present.
+///
+/// A task that is absent or belongs to another namespace or another queue is
+/// not part of the result.
+pub(crate) async fn task_ids_in_scope<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    task_ids: &[Uuid],
+) -> Result<Vec<Uuid>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            TASK_IDS_IN_SCOPE,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(task_ids),
+            ],
+        ))
+        .await?;
+    rows.iter()
+        .map(|row| row.try_get_by::<Uuid, usize>(0).map_err(Error::from))
+        .collect()
+}
+
+/// Locks the tasks of the queue that are present for update.
+///
+/// The rows are locked in identifier order, so two sets of the same queue take
+/// their locks in the same order. A task that is absent or belongs to another
+/// namespace or another queue is not part of the result.
+pub(crate) async fn lock_tasks_by_ids<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    task_ids: &[Uuid],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            LOCK_TASKS_BY_IDS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(task_ids),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
 }
 
 /// Reads the present tasks of the queue from a batch of identifiers.
@@ -462,14 +677,19 @@ pub(crate) async fn has_live_attempts<C: ConnectionTrait>(
 /// the caller. The lease is compared against the transaction clock. The read
 /// takes no row lock.
 ///
-/// More than [`crate::queue::MAX_TASK_BATCH_SIZE`] matching tasks are refused
-/// instead of truncated, so a caller never reads a partial activity result.
+/// An optional set of identifiers restricts the read to those tasks, a task of
+/// another kind is then not part of the result.
+///
+/// More than [`crate::queue::MAX_TASK_COLLECTION_SIZE`] matching tasks are
+/// refused instead of truncated, so a caller never reads a partial activity
+/// result.
 pub(crate) async fn active_tasks_of_kind<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
     kind: &TaskKind,
     lease_grace: Duration,
+    task_ids: Option<&[Uuid]>,
 ) -> Result<Vec<Task>> {
     let rows = connection
         .query_all_raw(sql::statement(
@@ -479,58 +699,22 @@ pub(crate) async fn active_tasks_of_kind<C: ConnectionTrait>(
                 queue.as_str().into(),
                 kind.as_ref().into(),
                 duration_micros(lease_grace).into(),
+                optional_uuid_array(task_ids),
             ],
         ))
         .await?;
-    if rows.len() > crate::queue::MAX_TASK_BATCH_SIZE {
+    if rows.len() > crate::queue::MAX_TASK_COLLECTION_SIZE {
         return Err(Error::Validation {
             field: "activity",
             reason: format!(
                 "activity result exceeds the bound of {} tasks",
-                crate::queue::MAX_TASK_BATCH_SIZE
+                crate::queue::MAX_TASK_COLLECTION_SIZE
             ),
         });
     }
     rows.into_iter()
         .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
         .collect()
-}
-
-/// Reads one active task of one kind in the transaction of the caller.
-///
-/// A task that is absent or belongs to another namespace, another queue or
-/// another kind is reported as `NotFound`. A task of the scope that is not
-/// active is reported as `None`. The read takes no row lock.
-pub(crate) async fn active_task_of_kind<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    kind: &TaskKind,
-    task_id: TaskId,
-    lease_grace: Duration,
-) -> Result<Option<Task>> {
-    let task = task_by_id(connection, namespace, queue, task_id)
-        .await?
-        .filter(|task| task.kind() == kind)
-        .ok_or(Error::NotFound)?;
-    match task.status() {
-        TaskStatus::Queued | TaskStatus::Running | TaskStatus::CancelRequested => Ok(Some(task)),
-        _ => {
-            let live = fetch_scalar::<bool>(
-                connection,
-                sql::statement(
-                    ACTIVE_TASK_OF_KIND,
-                    vec![
-                        task_id.as_uuid().into(),
-                        duration_micros(lease_grace).into(),
-                    ],
-                ),
-            )
-            .await?
-            .unwrap_or(false);
-            Ok(live.then_some(task))
-        }
-    }
 }
 
 /// Lists the tasks of the queue, newest first.
@@ -566,45 +750,51 @@ pub(crate) async fn list_tasks<C: ConnectionTrait>(
     rows.into_iter().map(task_from_model).collect()
 }
 
-/// Lists the attempts of a task, newest first.
-pub(crate) async fn list_attempts<C: ConnectionTrait>(
+/// Reads the attempts of a set of tasks.
+///
+/// Every task of the set contributes at most the given number of its
+/// attempts, the newest attempt of a task first. The attempts are ordered by
+/// the identifier of their task and then by their history.
+pub(crate) async fn attempts_by_task_ids<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    task_id: TaskId,
+    task_ids: &[Uuid],
     limit: u32,
 ) -> Result<Vec<Attempt>> {
-    let scoped = task_entity::Entity::find_by_id(task_id.as_uuid())
-        .filter(task_entity::Column::Namespace.eq(namespace.as_str()))
-        .filter(task_entity::Column::Queue.eq(queue.as_str()))
-        .one(connection)
-        .await?
-        .is_some();
-    if !scoped {
+    if task_ids.is_empty() {
         return Ok(Vec::new());
     }
-    let rows = attempt_entity::Entity::find()
-        .filter(attempt_entity::Column::TaskId.eq(task_id.as_uuid()))
-        .order_by_desc(attempt_entity::Column::AttemptNumber)
-        .limit(u64::from(limit))
-        .all(connection)
+    let rows = connection
+        .query_all_raw(sql::statement(
+            ATTEMPTS_BY_TASK_IDS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(task_ids),
+                i64::from(limit).into(),
+            ],
+        ))
         .await?;
-    rows.into_iter().map(attempt_from_model).collect()
+    rows.into_iter()
+        .map(|row| attempt_from_model(attempt_entity::Model::from_query_result(&row, "")?))
+        .collect()
 }
 
-/// Claims the next ready task of the queue.
+/// Claims a bounded set of ready tasks of the queue.
 ///
-/// A target restricts the claim to one task of the queue. The claim is `None`
-/// when the target is not ready, not of this queue or locked by another
-/// transaction, never another task of the queue.
-pub(crate) async fn claim_task<C: ConnectionTrait>(
+/// An optional set of identifiers restricts the claim to those tasks, the claim
+/// never falls back to another task of the queue. The claim is empty when the
+/// targets are not ready, not of this queue or locked by another transaction.
+pub(crate) async fn claim_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
     worker_id: &str,
     lease_ttl: Duration,
-    target: Option<TaskId>,
-) -> Result<Option<crate::model::Claim>> {
+    limit: u32,
+    task_ids: Option<&[Uuid]>,
+) -> Result<Vec<crate::model::Claim>> {
     // The lock statement runs on its own so that a READ COMMITTED transaction
     // takes a fresh snapshot after it acquired the lock. A limit that was
     // stored while the claim waited is therefore visible to the count below.
@@ -618,239 +808,109 @@ pub(crate) async fn claim_task<C: ConnectionTrait>(
             reason: "all task claims require READ COMMITTED".to_owned(),
         });
     }
-    if let Some(limit) = queue_policy(connection, namespace, queue)
+    let mut limit = i64::from(limit);
+    if let Some(policy) = queue_policy(connection, namespace, queue)
         .await?
         .max_concurrent_attempts
     {
         let running = running_attempt_count(connection, namespace, queue).await?;
-        if running >= i64::from(limit) {
-            return Ok(None);
+        limit = limit.min(i64::from(policy) - running);
+        if limit <= 0 {
+            return Ok(Vec::new());
         }
     }
 
-    let row = connection
-        .query_one_raw(sql::statement(
-            CLAIM,
+    let rows = connection
+        .query_all_raw(sql::statement(
+            CLAIM_TASKS,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
                 worker_id.into(),
-                Uuid::new_v4().into(),
-                Uuid::new_v4().into(),
                 duration_millis(lease_ttl).into(),
-                target.map(|task_id| task_id.as_uuid()).into(),
+                limit.into(),
+                optional_uuid_array(task_ids),
             ],
         ))
         .await?;
-    let attempt = match row {
-        Some(row) => attempt_from_model(attempt_entity::Model::from_query_result(&row, "")?)?,
-        None => return Ok(None),
-    };
-    let task = task_by_id(connection, namespace, queue, attempt.task_id())
-        .await?
-        .ok_or(Error::NotFound)?;
-    Ok(Some(crate::model::Claim::from_parts(task, attempt)))
-}
-
-/// Renews the lease of an attempt.
-pub(crate) async fn renew_attempt<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-    lease_ttl: Duration,
-) -> Result<OffsetDateTime> {
-    lock_attempt(connection, namespace, queue, attempt).await?;
-    let row = connection
-        .query_one_raw(sql::statement(
-            RENEW,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-                duration_millis(lease_ttl).into(),
-            ],
-        ))
-        .await?;
-    match row {
-        Some(row) => row
-            .try_get_by::<Option<OffsetDateTime>, usize>(0)?
-            .ok_or(Error::LeaseLost {
-                task_id: attempt.task_id().as_uuid(),
-            }),
-        None => Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        }),
+    if rows.is_empty() {
+        return Ok(Vec::new());
     }
-}
-
-/// Completes an attempt and the task it belongs to.
-pub(crate) async fn complete_attempt<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-    result: Option<Value>,
-) -> Result<Task> {
-    lock_task_attempt(connection, namespace, queue, attempt).await?;
-    let row = connection
-        .query_one_raw(sql::statement(
-            COMPLETE,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-                result.into(),
-            ],
-        ))
-        .await?;
-    match row {
-        Some(row) => task_from_model(task_entity::Model::from_query_result(&row, "")?),
-        None => Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        }),
+    let mut attempts = Vec::with_capacity(rows.len());
+    for row in &rows {
+        attempts.push(attempt_from_model(
+            attempt_entity::Model::from_query_result(row, "")?,
+        )?);
     }
-}
-
-/// Fails an attempt. A retryable failure requeues the task while its budget
-/// allows it.
-pub(crate) async fn fail_attempt<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-    failure: &Failure,
-    retry_delay: Duration,
-) -> Result<Task> {
-    lock_task_attempt(connection, namespace, queue, attempt).await?;
-    let row = connection
-        .query_one_raw(sql::statement(
-            FAIL,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-                failure.error().cloned().into(),
-                failure.is_retryable().into(),
-                duration_micros(retry_delay).into(),
-            ],
-        ))
-        .await?;
-    match row {
-        Some(row) => task_from_model(task_entity::Model::from_query_result(&row, "")?),
-        None => Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        }),
+    let claimed_ids: Vec<Uuid> = attempts
+        .iter()
+        .map(|attempt| attempt.task_id().as_uuid())
+        .collect();
+    let tasks = tasks_by_ids(connection, namespace, queue, &claimed_ids).await?;
+    let mut claims = Vec::with_capacity(attempts.len());
+    for attempt in attempts {
+        let task = tasks
+            .iter()
+            .find(|task| task.id() == attempt.task_id())
+            .cloned()
+            .ok_or(Error::NotFound)?;
+        claims.push(crate::model::Claim::from_parts(task, attempt));
     }
+    Ok(claims)
 }
 
-/// Requests the cancellation of a task.
+/// Requests the cancellation of a set of tasks.
 ///
 /// A queued task is cancelled at once, a running task is marked for
-/// cancellation and a terminal task is reported unchanged.
-pub(crate) async fn cancel_task<C: ConnectionTrait>(
+/// cancellation. A task that is already cancel requested keeps its state, a
+/// terminal task is not part of the result.
+pub(crate) async fn cancel_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Task> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            CANCEL,
+    task_ids: &[Uuid],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            CANCEL_TASKS,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
-                task_id.as_uuid().into(),
+                uuid_array(task_ids),
             ],
         ))
         .await?;
-    if let Some(row) = row {
-        return task_from_model(task_entity::Model::from_query_result(&row, "")?);
-    }
-    match task_by_id(connection, namespace, queue, task_id).await? {
-        Some(task) => Ok(task),
-        None => Err(Error::NotFound),
-    }
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
 }
 
-/// Schedules a failed task again with a larger budget.
-pub(crate) async fn retry_failed_task<C: ConnectionTrait>(
+/// Grants the requested additional attempts to a set of failed tasks.
+///
+/// The additional attempts are paired with the identifiers by their position.
+/// A task that is not failed is not part of the result.
+pub(crate) async fn retry_failed_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    task_id: TaskId,
-    additional_attempts: u32,
-) -> Result<Task> {
-    let additional = i32::try_from(additional_attempts).map_err(|_| Error::Validation {
-        field: "additional_attempts",
-        reason: format!("must not exceed {MAX_ADDITIONAL_ATTEMPTS}"),
-    })?;
-    let row = connection
-        .query_one_raw(sql::statement(
-            RETRY_FAILED,
+    task_ids: &[Uuid],
+    additional_attempts: &[u32],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            RETRY_FAILED_TASKS,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
-                task_id.as_uuid().into(),
-                i64::from(additional).into(),
+                uuid_array(task_ids),
+                bigint_array(additional_attempts),
                 i64::from(i32::MAX).into(),
             ],
         ))
         .await?;
-    if let Some(row) = row {
-        return task_from_model(task_entity::Model::from_query_result(&row, "")?);
-    }
-    match task_by_id(connection, namespace, queue, task_id).await? {
-        Some(task) => Err(Error::InvalidTaskState {
-            task_id: task_id.as_uuid(),
-            status: task.status().to_string(),
-            action: "retry",
-        }),
-        None => Err(Error::NotFound),
-    }
-}
-
-/// Deletes one terminal task of the queue.
-///
-/// The task row is locked before its status is read, so a concurrent retry or
-/// claim either completes before the check or waits for the deletion. A task
-/// that is absent or out of scope yields `false`, an active task of the scope
-/// is refused and a terminal task is deleted with its attempt history.
-pub(crate) async fn delete_task<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Result<bool> {
-    let task = match lock_task(connection, namespace, queue, task_id).await {
-        Ok(task) => task,
-        Err(Error::NotFound) => return Ok(false),
-        Err(error) => return Err(error),
-    };
-    if !task.status().is_terminal() {
-        return Err(Error::InvalidTaskState {
-            task_id: task_id.as_uuid(),
-            status: task.status().to_string(),
-            action: "deleted",
-        });
-    }
-    let result = connection
-        .execute_raw(sql::statement(
-            DELETE_TERMINAL,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                task_id.as_uuid().into(),
-            ],
-        ))
-        .await?;
-    Ok(result.rows_affected() == 1)
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
 }
 
 /// Deletes a batch of terminal tasks of the queue by their identifiers.
@@ -963,227 +1023,24 @@ pub(crate) async fn prune_terminal_tasks<C: ConnectionTrait>(
         .collect()
 }
 
-/// Requests the cooperative pause of one task.
-pub(crate) async fn pause_task<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Task> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            PAUSE_TASK,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                task_id.as_uuid().into(),
-            ],
-        ))
-        .await?;
-    if let Some(row) = row {
-        return task_from_model(task_entity::Model::from_query_result(&row, "")?);
-    }
-    match task_by_id(connection, namespace, queue, task_id).await? {
-        Some(task) if matches!(task.status(), TaskStatus::Queued | TaskStatus::Running) => Ok(task),
-        Some(task) => Err(Error::InvalidTaskState {
-            task_id: task_id.as_uuid(),
-            status: task.status().to_string(),
-            action: "paused",
-        }),
-        None => Err(Error::NotFound),
-    }
-}
-
-/// Resumes a pausing or paused task.
-pub(crate) async fn resume_task<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Task> {
-    let row = connection
-        .query_one_raw(sql::statement(
-            RESUME_TASK,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                task_id.as_uuid().into(),
-            ],
-        ))
-        .await?;
-    if let Some(row) = row {
-        return task_from_model(task_entity::Model::from_query_result(&row, "")?);
-    }
-    match task_by_id(connection, namespace, queue, task_id).await? {
-        Some(task) if matches!(task.status(), TaskStatus::Queued | TaskStatus::Running) => Ok(task),
-        Some(task) => Err(Error::InvalidTaskState {
-            task_id: task_id.as_uuid(),
-            status: task.status().to_string(),
-            action: "resumed",
-        }),
-        None => Err(Error::NotFound),
-    }
-}
-
-/// Seals the exact attempt of a task as a parked pause checkpoint.
-pub(crate) async fn park_paused<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-) -> Result<Task> {
-    lock_task_attempt(connection, namespace, queue, attempt).await?;
-    let task = task_by_id(connection, namespace, queue, attempt.task_id())
-        .await?
-        .ok_or(Error::NotFound)?;
-    if attempt.pause_generation() > task.pause_generation() {
-        return Err(Error::PauseGenerationMismatch {
-            task_id: attempt.task_id().as_uuid(),
-            expected: task.pause_generation(),
-            found: attempt.pause_generation(),
-        });
-    }
-    let row = connection
-        .query_one_raw(sql::statement(
-            PARK_PAUSED,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-            ],
-        ))
-        .await?;
-    match row {
-        Some(row) => task_from_model(task_entity::Model::from_query_result(&row, "")?),
-        None => Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        }),
-    }
-}
-
-/// The outcome of a release of an attempt.
-pub(crate) struct ReleaseOutcome {
-    /// The task of the released attempt.
-    pub task: Task,
-    /// Whether the task was genuinely requeued and may be claimed again.
-    pub requeued: bool,
-}
-
-/// Releases the exact attempt of a task without spending its failure budget.
+/// Requests the cooperative pause of a set of tasks.
 ///
-/// The attempt must be the one of the caller: the namespace, the queue, the
-/// task, the attempt, the fencing token and the worker of the attempt must
-/// match, the attempt must still run and its lease must not have expired. The
-/// identity of the caller is matched against the worker of the attempt
-/// independently, so the attempt of another worker is never released.
-///
-/// A release that was already applied by the same caller and the same owner is
-/// a read only replay, it returns the current task of the task and changes
-/// nothing.
-pub(crate) async fn release_attempt<C: ConnectionTrait>(
+/// A queued task is paused at once without an attempt, a running task enters
+/// the pausing state until its attempt parks. A task that is already paused or
+/// pausing keeps its generation, so it is not part of the result.
+pub(crate) async fn pause_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    attempt: &Attempt,
-    worker_id: &str,
-) -> Result<ReleaseOutcome> {
-    if !attempt.is_owned_by(worker_id) {
-        return Err(Error::LeaseLost {
-            task_id: attempt.task_id().as_uuid(),
-        });
-    }
-    if let Err(error) = lock_task_attempt(connection, namespace, queue, attempt).await {
-        if matches!(error, Error::LeaseLost { .. })
-            && attempt_is_released(connection, namespace, queue, attempt, worker_id).await?
-        {
-            return Ok(ReleaseOutcome {
-                task: released_task(connection, namespace, queue, attempt).await?,
-                requeued: false,
-            });
-        }
-        return Err(error);
-    }
-    let row = connection
-        .query_one_raw(sql::statement(
-            RELEASE,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-                attempt.worker_id().into(),
-                worker_id.into(),
-            ],
-        ))
-        .await?;
-    let row = row.ok_or(Error::LeaseLost {
-        task_id: attempt.task_id().as_uuid(),
-    })?;
-    let task = task_from_model(task_entity::Model::from_query_result(&row, "")?)?;
-    // A genuine release queues the task, also when the task stays paused: the
-    // wake up notification tells the workers that the state of the task
-    // changed, not that the task is claimable.
-    let requeued = matches!(task.status(), TaskStatus::Queued);
-    Ok(ReleaseOutcome { task, requeued })
-}
-
-/// Whether the captured attempt was already released by its owner.
-pub(crate) async fn attempt_is_released<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-    worker_id: &str,
-) -> Result<bool> {
-    Ok(fetch_scalar::<bool>(
-        connection,
-        sql::statement(
-            ATTEMPT_RELEASED,
-            vec![
-                namespace.as_str().into(),
-                queue.as_str().into(),
-                attempt.task_id().as_uuid().into(),
-                attempt.id().as_uuid().into(),
-                attempt.fencing_token().as_uuid().into(),
-                attempt.worker_id().into(),
-                worker_id.into(),
-            ],
-        ),
-    )
-    .await?
-    .unwrap_or(false))
-}
-
-/// Reads the current task of a released attempt.
-async fn released_task<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    attempt: &Attempt,
-) -> Result<Task> {
-    task_by_id(connection, namespace, queue, attempt.task_id())
-        .await?
-        .ok_or(Error::NotFound)
-}
-
-/// Seals the attempts whose lease expired and schedules their tasks again.
-pub(crate) async fn recover_expired_tasks<C: ConnectionTrait>(
-    connection: &C,
-    namespace: &Namespace,
-    queue: &QueueName,
-    limit: u32,
+    task_ids: &[Uuid],
 ) -> Result<Vec<Task>> {
     let rows = connection
         .query_all_raw(sql::statement(
-            RECOVER_EXPIRED,
+            PAUSE_TASKS,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
-                i64::from(limit).into(),
-                Option::<Uuid>::None.into(),
+                uuid_array(task_ids),
             ],
         ))
         .await?;
@@ -1192,31 +1049,56 @@ pub(crate) async fn recover_expired_tasks<C: ConnectionTrait>(
         .collect()
 }
 
-/// Seals the expired attempt of one task of the queue and schedules it again.
+/// Resumes a set of pausing or paused tasks.
 ///
-/// The recovery never falls back to another task. A target that is absent, out
-/// of scope, not expired or sealed by another transaction yields `None`.
-pub(crate) async fn recover_expired_task<C: ConnectionTrait>(
+/// A task that is already unpaused keeps its state, so it is not part of the
+/// result.
+pub(crate) async fn resume_tasks<C: ConnectionTrait>(
     connection: &C,
     namespace: &Namespace,
     queue: &QueueName,
-    task_id: TaskId,
-) -> Result<Option<Task>> {
+    task_ids: &[Uuid],
+) -> Result<Vec<Task>> {
+    let rows = connection
+        .query_all_raw(sql::statement(
+            RESUME_TASKS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(task_ids),
+            ],
+        ))
+        .await?;
+    rows.into_iter()
+        .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
+        .collect()
+}
+
+/// Seals the attempts whose lease expired and schedules their tasks again.
+///
+/// An optional set of identifiers restricts the pass to those tasks, the pass
+/// never falls back to another task of the queue.
+pub(crate) async fn recover_expired_tasks<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    limit: u32,
+    task_ids: Option<&[Uuid]>,
+) -> Result<Vec<Task>> {
     let rows = connection
         .query_all_raw(sql::statement(
             RECOVER_EXPIRED,
             vec![
                 namespace.as_str().into(),
                 queue.as_str().into(),
-                1i64.into(),
-                task_id.as_uuid().into(),
+                i64::from(limit).into(),
+                optional_uuid_array(task_ids),
             ],
         ))
         .await?;
     rows.into_iter()
-        .next()
         .map(|row| task_from_model(task_entity::Model::from_query_result(&row, "")?))
-        .transpose()
+        .collect()
 }
 
 pub(crate) fn task_from_model(row: task_entity::Model) -> Result<Task> {
@@ -1280,6 +1162,41 @@ fn uuid_array(task_ids: &[Uuid]) -> SeaValue {
             task_ids
                 .iter()
                 .map(|task_id| SeaValue::Uuid(Some(*task_id)))
+                .collect(),
+        )),
+    )
+}
+
+/// An optional set of identifiers.
+///
+/// A missing set binds `NULL`, so a statement can tell an unrestricted call
+/// from a call with an empty set.
+fn optional_uuid_array(task_ids: Option<&[Uuid]>) -> SeaValue {
+    match task_ids {
+        Some(task_ids) => uuid_array(task_ids),
+        None => SeaValue::Array(ArrayType::Uuid, None),
+    }
+}
+
+fn text_array(values: &[String]) -> SeaValue {
+    SeaValue::Array(
+        ArrayType::String,
+        Some(Box::new(
+            values
+                .iter()
+                .map(|value| SeaValue::String(Some(value.clone())))
+                .collect(),
+        )),
+    )
+}
+
+fn bigint_array(values: &[u32]) -> SeaValue {
+    SeaValue::Array(
+        ArrayType::BigInt,
+        Some(Box::new(
+            values
+                .iter()
+                .map(|value| SeaValue::BigInt(Some(i64::from(*value))))
                 .collect(),
         )),
     )

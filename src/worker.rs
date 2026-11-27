@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
 use serde_json::Value;
+use time::OffsetDateTime;
 use tokio::task::{AbortHandle, JoinError, JoinHandle, JoinSet};
 use tokio::time::Instant;
 use tokio_util::sync::CancellationToken;
@@ -18,8 +19,11 @@ use uuid::Uuid;
 use crate::config::WorkerConfig;
 use crate::error::{Error, Result};
 use crate::handler::{HandlerError, Outcome, SharedHandler, TaskContext, TaskHandler};
-use crate::model::{Attempt, Failure, TaskId, TaskKind, TaskPauseState};
-use crate::queue::Queue;
+use crate::model::{
+    Attempt, ClaimRequest, Completion, Failure, FailureReport, RecoveryRequest, Task, TaskId,
+    TaskKind, TaskPauseState,
+};
+use crate::queue::{MAX_TASK_COLLECTION_SIZE, Queue};
 use crate::wake::{WakeListener, Wakeup};
 
 /// The delay before the worker tries again after a failed claim.
@@ -315,6 +319,15 @@ struct RunContext {
     registry: Registry,
     wakeup: Wakeup,
     shutdown: CancellationToken,
+    /// The lock of the background traffic of the worker.
+    ///
+    /// The heartbeat, the cancellation poll and the recovery pass take their
+    /// connections from the pool of the caller. They share one lock, so that
+    /// the background traffic of a worker uses at most one connection at a
+    /// time and the heartbeat of a worker is never starved by its own
+    /// background traffic. The lock is taken by the heartbeat first, the
+    /// other two skip their cycle when the lock is busy.
+    background: tokio::sync::Mutex<()>,
 }
 
 /// Whether a claimed task may still be started.
@@ -333,6 +346,16 @@ fn may_dispatch(shutdown: &CancellationToken) -> bool {
 /// after the lease expired.
 fn authority_margin(lease_ttl: Duration) -> Duration {
     (lease_ttl / 10).max(Duration::from_millis(1))
+}
+
+/// The longest a background cycle may hold the lock of the background traffic.
+///
+/// The cancellation poll and the recovery pass release the lock within this
+/// time, so a busy or stalled background query cannot defer the heartbeat for
+/// more than half of the lease and the heartbeat can still stop a handler
+/// within its own authority.
+fn background_cycle_limit(config: &WorkerConfig) -> Duration {
+    (config.lease_ttl / 2).max(config.heartbeat_interval)
 }
 
 /// A worker of one queue.
@@ -386,6 +409,7 @@ impl Worker {
             registry: Registry::default(),
             wakeup: Wakeup::new(),
             shutdown: shutdown.clone(),
+            background: tokio::sync::Mutex::new(()),
         });
 
         let wakeup = context.wakeup.clone();
@@ -455,6 +479,26 @@ impl WorkerBuilder {
     }
 }
 
+/// Reserves the permits of one collection claim.
+///
+/// The first permit was awaited by the caller, every additional permit is
+/// taken only when it is available now. The reservation never waits for a
+/// future slot and never exceeds the collection bound of the queue.
+async fn reserve_permits(
+    permits: &Arc<tokio::sync::Semaphore>,
+    first: tokio::sync::OwnedSemaphorePermit,
+) -> Vec<tokio::sync::OwnedSemaphorePermit> {
+    let mut reserved = Vec::with_capacity(MAX_TASK_COLLECTION_SIZE);
+    reserved.push(first);
+    while reserved.len() < MAX_TASK_COLLECTION_SIZE {
+        match permits.clone().try_acquire_owned() {
+            Ok(permit) => reserved.push(permit),
+            Err(_) => break,
+        }
+    }
+    reserved
+}
+
 /// Claims the tasks of the queue and runs their handlers.
 async fn claim_loop(context: Arc<RunContext>) -> Result<()> {
     let mut handlers = JoinSet::new();
@@ -468,60 +512,95 @@ async fn claim_loop(context: Arc<RunContext>) -> Result<()> {
             let _ = result;
         }
 
-        let permit = tokio::select! {
+        let first = tokio::select! {
             _ = context.shutdown.cancelled() => break,
             permit = permits.clone().acquire_owned() => match permit {
                 Ok(permit) => permit,
                 Err(_) => break,
             },
         };
+        // Reserve every permit that is available now, without waiting for a
+        // later one. The claim of the collection is bounded by this
+        // reservation and by the collection contract of the queue.
+        let reserved = reserve_permits(&permits, first).await;
+        let limit = u32::try_from(reserved.len()).expect("the reservation is bounded");
+
+        // The conservative authority of the claim is stamped before the queue
+        // call, so it never includes the pool checkout, the statement, the
+        // commit or the response latency. A claim whose authority is gone when
+        // it returns never starts a handler.
+        let claim_boundary =
+            Instant::now() + context.config.lease_ttl - authority_margin(context.config.lease_ttl);
 
         // The claim waits for a connection and for the database. The shutdown
         // interrupts it, so that the grace period of the worker starts at once
         // and is not deferred by a busy pool or by a slow statement.
+        let request = ClaimRequest::new(&context.worker_id, limit);
         let claim = tokio::select! {
             biased;
-            _ = context.shutdown.cancelled() => break,
-            claim = context.queue.claim(&context.worker_id) => claim,
+            _ = context.shutdown.cancelled() => {
+                drop(reserved);
+                break;
+            }
+            claim = context.queue.claim(&request) => claim,
         };
 
         match claim {
-            Ok(Some(claim)) => {
-                // The dispatch boundary: a task that was claimed while the
-                // shutdown was requested is not started. Its lease stays
-                // recoverable, the task is not finished.
-                if !may_dispatch(&context.shutdown) {
-                    drop(permit);
+            Ok(claims) => {
+                let mut reserved = reserved.into_iter();
+                let mut dispatched = 0usize;
+                let mut stop = false;
+                let mut expired = false;
+                for claim in claims {
+                    let Some(permit) = reserved.next() else {
+                        break;
+                    };
+                    // The dispatch boundary: a task that was claimed while the
+                    // shutdown was requested is not started. Its lease stays
+                    // recoverable, the task is not finished.
+                    if !may_dispatch(&context.shutdown) {
+                        stop = true;
+                        break;
+                    }
+                    // A delayed claim response must never start a handler with
+                    // an authority that is already gone.
+                    if Instant::now() >= claim_boundary {
+                        expired = true;
+                        break;
+                    }
+                    let task_context = TaskContext::new(
+                        context.queue.clone(),
+                        claim.attempt().clone(),
+                        claim.task().id(),
+                        claim.task().kind().clone(),
+                        claim.task().payload().clone(),
+                        CancellationToken::new(),
+                        Arc::new(AtomicBool::new(false)),
+                    );
+                    let handler = context.handlers.get(claim.task().kind()).cloned();
+                    let task_context = Arc::new(task_context);
+                    let context = context.clone();
+                    handlers.spawn(async move {
+                        supervise(context, handler, task_context, permit, claim_boundary).await;
+                    });
+                    dispatched += 1;
+                }
+                // The unused reservations of a partial, empty or stopped
+                // dispatch return to the semaphore at once.
+                drop(reserved);
+                if stop {
                     break;
                 }
-                let task_context = TaskContext::new(
-                    context.queue.clone(),
-                    claim.attempt().clone(),
-                    claim.task().id(),
-                    claim.task().kind().clone(),
-                    claim.task().payload().clone(),
-                    CancellationToken::new(),
-                    Arc::new(AtomicBool::new(false)),
-                );
-                let deadline = Instant::now() + context.config.lease_ttl
-                    - authority_margin(context.config.lease_ttl);
-                let handler = context.handlers.get(claim.task().kind()).cloned();
-                let task_context = Arc::new(task_context);
-                let context = context.clone();
-                handlers.spawn(async move {
-                    supervise(context, handler, task_context, permit, deadline).await;
-                });
-            }
-            Ok(None) => {
-                drop(permit);
-                tokio::select! {
-                    _ = context.shutdown.cancelled() => break,
-                    _ = context.wakeup.wait() => {}
-                    _ = tokio::time::sleep(context.config.idle_poll_interval) => {}
+                if dispatched == 0 || expired {
+                    tokio::select! {
+                        _ = context.shutdown.cancelled() => break,
+                        _ = context.wakeup.wait() => {}
+                        _ = tokio::time::sleep(context.config.idle_poll_interval) => {}
+                    }
                 }
             }
             Err(_) => {
-                drop(permit);
+                drop(reserved);
                 tokio::select! {
                     _ = context.shutdown.cancelled() => break,
                     _ = tokio::time::sleep(CLAIM_BACKOFF) => {}
@@ -612,19 +691,32 @@ async fn supervise(
     }
 
     let result = match outcome {
-        Outcome::Completed(result) => context.queue.complete(&attempt, result).await.map(|_| ()),
-        Outcome::Failed(failure) => context.queue.fail(&attempt, &failure).await.map(|_| ()),
-        Outcome::Paused => context
-            .queue
-            .park_paused(&attempt)
-            .await
-            .map(|_| ())
-            // A park that lost the lease changes nothing; the newer attempt is
-            // authoritative.
+        Outcome::Completed(result) => single_outcome(
+            context
+                .queue
+                .complete(&[Completion::new(&attempt, result)])
+                .await,
+        ),
+        Outcome::Failed(failure) => single_outcome(
+            context
+                .queue
+                .fail(&[FailureReport::new(&attempt, &failure)])
+                .await,
+        ),
+        Outcome::Paused => {
+            single_outcome(
+                context
+                    .queue
+                    .park_paused(std::slice::from_ref(&attempt))
+                    .await,
+            )
+            // A park that lost the lease changes nothing; the newer attempt
+            // is authoritative.
             .or_else(|error| match error {
                 Error::LeaseLost { .. } | Error::PauseGenerationMismatch { .. } => Ok(()),
                 other => Err(other),
-            }),
+            })
+        }
         Outcome::ExternallyCompleted => {
             match context.queue.attempt_is_sealed(&attempt).await {
                 // The handler committed the terminal of this exact attempt.
@@ -633,16 +725,17 @@ async fn supervise(
                 // The signal is not backed by a seal of this attempt. The
                 // normal failure write either seals the still owned attempt or
                 // reports the lost lease without touching a newer attempt.
-                Ok(false) => context
-                    .queue
-                    .fail(
-                        &attempt,
-                        &Failure::permanent(Some(failure_payload(
-                            "external completion was not sealed",
-                        ))),
-                    )
-                    .await
-                    .map(|_| ()),
+                Ok(false) => single_outcome(
+                    context
+                        .queue
+                        .fail(&[FailureReport::new(
+                            &attempt,
+                            &Failure::permanent(Some(failure_payload(
+                                "external completion was not sealed",
+                            ))),
+                        )])
+                        .await,
+                ),
                 Err(error) => Err(error),
             }
         }
@@ -650,6 +743,21 @@ async fn supervise(
     let _ = result;
 
     context.wakeup.wake();
+}
+
+/// The outcome of a write of a collection with one attempt.
+///
+/// The write of the worker always carries one attempt, so the outcome of the
+/// collection is the outcome of that attempt.
+fn single_outcome(outcomes: Result<Vec<Result<Task>>>) -> Result<(), Error> {
+    match outcomes {
+        Ok(results) => match results.into_iter().next() {
+            Some(Ok(_)) => Ok(()),
+            Some(Err(error)) => Err(error),
+            None => Ok(()),
+        },
+        Err(error) => Err(error),
+    }
 }
 
 /// The payload of a failure of the worker.
@@ -682,9 +790,9 @@ impl Drop for HandlerTask {
 
 /// Renews the leases of the running attempts.
 ///
-/// Every attempt is renewed on a task of its own, so that a renewal that
-/// waits for a connection or for the row of an attempt cannot defer the
-/// deadline of another attempt.
+/// The attempts of a heartbeat are renewed as bounded collections, so that one
+/// statement renews the leases of many attempts. Every attempt of the
+/// collection keeps its own failure budget and its own authority.
 async fn heartbeat_loop(context: Arc<RunContext>) {
     let mut ticker = tokio::time::interval(context.config.heartbeat_interval);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
@@ -695,95 +803,222 @@ async fn heartbeat_loop(context: Arc<RunContext>) {
             _ = ticker.tick() => {}
         }
         while renewals.try_join_next().is_some() {}
+        let mut batch = Vec::new();
         for (task_id, attempt, deadline) in context.registry.active_attempts() {
             let identity = AttemptIdentity::of(&attempt);
             if !context.registry.start_renewal(&task_id, identity) {
                 continue;
             }
+            batch.push((task_id, attempt, deadline));
+        }
+        for chunk in batch.chunks(MAX_TASK_COLLECTION_SIZE) {
             let context = context.clone();
+            let chunk = chunk.to_vec();
             renewals.spawn(async move {
-                renew_attempt(context, task_id, attempt, deadline).await;
+                renew_batch(context, chunk).await;
             });
         }
     }
     renewals.abort_all();
 }
 
-/// Renews the lease of one attempt.
+/// The renewal decision of one attempt of a batch.
+enum RenewalAction {
+    /// The renewal succeeded; the attempt keeps a conservative boundary.
+    Extend(Instant),
+    /// The attempt is stopped at once.
+    Revoke,
+    /// The attempt needs a final seal check at its own absolute boundary.
+    Check(Instant),
+    /// The attempt keeps its handler and its captured authority.
+    Keep,
+}
+
+/// The decision of one attempt of a renewal batch.
 ///
-/// The renewal is bounded by the authority that is left. It must not wait past
-/// the expiry of the lease, not even when the pool or the row of the attempt
-/// is busy.
-async fn renew_attempt(
-    context: Arc<RunContext>,
-    task_id: TaskId,
-    attempt: Attempt,
+/// The decision never awaits another attempt, so an earlier boundary is
+/// revoked before any sibling is checked.
+fn renewal_action(
+    result: Option<&Result<OffsetDateTime>>,
+    expired: bool,
+    failures: u32,
+    budget: u32,
+    renew_boundary: Instant,
     deadline: Instant,
-) {
-    let identity = AttemptIdentity::of(&attempt);
-    let margin = authority_margin(context.config.lease_ttl);
-    let remaining = deadline.saturating_duration_since(Instant::now());
-    if remaining.is_zero() {
-        revoke_unless_sealed(&context, task_id, &attempt, margin).await;
-        return;
-    }
-    let budget = remaining.saturating_sub(margin);
-    match tokio::time::timeout(budget, context.queue.renew(&attempt)).await {
-        Ok(Ok(_)) => {
-            let deadline = Instant::now() + context.config.lease_ttl - margin;
-            context
-                .registry
-                .extend_deadline(&task_id, identity, deadline);
-        }
-        Ok(Err(error)) => {
-            let lost = matches!(error, Error::LeaseLost { .. });
-            if lost {
-                match sealed_within(&context, &attempt, margin).await {
-                    Some(true) => context.registry.mark_terminal(&task_id, identity),
-                    Some(false) => context.registry.revoke(&task_id, identity),
-                    None => {
-                        let failures = context.registry.count_failure(&task_id, identity);
-                        if failures > context.config.heartbeat_failure_budget
-                            || Instant::now() >= deadline
-                        {
-                            context.registry.revoke(&task_id, identity);
-                        }
-                    }
-                }
+) -> RenewalAction {
+    match result {
+        Some(Ok(_)) => RenewalAction::Extend(renew_boundary),
+        Some(Err(Error::LeaseLost { .. })) => {
+            if expired {
+                RenewalAction::Revoke
             } else {
-                let failures = context.registry.count_failure(&task_id, identity);
-                if failures > context.config.heartbeat_failure_budget {
-                    revoke_unless_sealed(&context, task_id, &attempt, margin).await;
-                }
+                RenewalAction::Check(deadline)
             }
         }
-        Err(_elapsed) => {
-            revoke_unless_sealed(&context, task_id, &attempt, margin).await;
+        Some(Err(_)) | None => {
+            if expired {
+                RenewalAction::Revoke
+            } else if failures > budget {
+                RenewalAction::Check(deadline)
+            } else {
+                RenewalAction::Keep
+            }
         }
     }
-    context.registry.finish_renewal(&task_id, identity);
 }
 
-async fn sealed_within(context: &RunContext, attempt: &Attempt, budget: Duration) -> Option<bool> {
-    tokio::time::timeout(budget, context.queue.attempt_is_sealed(attempt))
+/// Renews the leases of a batch of attempts.
+///
+/// The conservative authority of the statement is stamped before the queue
+/// call, so the local deadline never includes the pool checkout, the statement,
+/// the commit or the response latency. Every wait of the renewal fits within
+/// the captured authority of its attempt.
+///
+/// The attempts that already lost their authority are revoked before any
+/// sibling is checked. The remaining final seal checks are independent tasks,
+/// each bounded by the absolute deadline of its own attempt, so the batch order
+/// and the latency of another sibling never delay an earlier boundary. The
+/// background lock is released before the seal checks, so a stalled check never
+/// starves the cancellation poll of the same worker.
+async fn renew_batch(context: Arc<RunContext>, batch: Vec<(TaskId, Attempt, Instant)>) {
+    let margin = authority_margin(context.config.lease_ttl);
+    let attempts: Vec<Attempt> = batch
+        .iter()
+        .map(|(_, attempt, _)| attempt.clone())
+        .collect();
+    // The earliest deadline of the batch bounds the collection statement, the
+    // per-attempt deadline bounds the work of that attempt.
+    let boundary = batch
+        .iter()
+        .map(|(_, _, deadline)| *deadline)
+        .min()
+        .unwrap_or_else(Instant::now);
+
+    // The renewal waits for the background traffic of the worker, so that the
+    // pool of the caller always has a connection for the heartbeat. The wait
+    // itself is bounded by the earliest authority of the batch.
+    let guard = tokio::time::timeout_at(boundary, context.background.lock())
         .await
-        .ok()
-        .and_then(std::result::Result::ok)
+        .ok();
+    let renew_boundary = Instant::now() + context.config.lease_ttl - margin;
+    let outcome = match &guard {
+        Some(_guard) => {
+            // The lock wait may have consumed the budget, so the remaining
+            // authority is read again from the absolute deadline.
+            let remaining = boundary.saturating_duration_since(Instant::now());
+            if remaining.is_zero() {
+                None
+            } else {
+                Some(tokio::time::timeout(remaining, context.queue.renew(&attempts)).await)
+            }
+        }
+        None => None,
+    };
+    // The seal checks are unrelated to the background traffic, so the lock is
+    // released before they can wait.
+    drop(guard);
+
+    let results: Vec<Option<&Result<OffsetDateTime>>> = match &outcome {
+        Some(Ok(Ok(results))) => (0..batch.len()).map(|index| results.get(index)).collect(),
+        Some(Ok(Err(_))) | Some(Err(_)) | None => vec![None; batch.len()],
+    };
+
+    let mut checks = Vec::new();
+    for (index, (task_id, attempt, deadline)) in batch.iter().enumerate() {
+        let identity = AttemptIdentity::of(attempt);
+        let expired = Instant::now() >= *deadline;
+        let failures = match results[index] {
+            Some(Ok(_)) | Some(Err(Error::LeaseLost { .. })) => 0,
+            _ if expired => 0,
+            _ => context.registry.count_failure(task_id, identity),
+        };
+        let action = renewal_action(
+            results[index],
+            expired,
+            failures,
+            context.config.heartbeat_failure_budget,
+            renew_boundary,
+            *deadline,
+        );
+        match action {
+            RenewalAction::Extend(boundary) => {
+                context
+                    .registry
+                    .extend_deadline(task_id, identity, boundary);
+                context.registry.finish_renewal(task_id, identity);
+            }
+            RenewalAction::Revoke => {
+                context.registry.revoke(task_id, identity);
+                context.registry.finish_renewal(task_id, identity);
+            }
+            RenewalAction::Keep => {
+                context.registry.finish_renewal(task_id, identity);
+            }
+            RenewalAction::Check(deadline) => checks.push((*task_id, attempt.clone(), deadline)),
+        }
+    }
+
+    if checks.is_empty() {
+        return;
+    }
+    let mut seal_checks = tokio::task::JoinSet::new();
+    for (task_id, attempt, deadline) in checks {
+        let context = context.clone();
+        seal_checks.spawn(async move {
+            let identity = AttemptIdentity::of(&attempt);
+            // The verification uses only the authority of the attempt. An
+            // unavailable database never grants an unbounded continuation to
+            // an unverified attempt.
+            if sealed_with_admission(&context, &attempt, deadline).await == Some(true) {
+                context.registry.mark_terminal(&task_id, identity);
+            } else {
+                context.registry.revoke(&task_id, identity);
+            }
+            context.registry.finish_renewal(&task_id, identity);
+        });
+    }
+    while seal_checks.join_next().await.is_some() {}
 }
 
-async fn revoke_unless_sealed(
+/// Whether the exact captured attempt is sealed, within the authority of the
+/// attempt and the background admission of the worker.
+///
+/// The check never queues on the background lock: it takes the admission only
+/// when it is free, retries after a short slice otherwise and gives up at the
+/// absolute deadline of its own attempt. A swarm of seal checks therefore
+/// cannot displace the heartbeat, the cancellation poll or the recovery pass,
+/// and the worker never checks out more than one background connection. An
+/// acquired query is bounded by the shorter of the remaining authority of the
+/// attempt and one background cycle. The admission is released before the
+/// caller changes the registry.
+async fn sealed_with_admission(
     context: &RunContext,
-    task_id: TaskId,
     attempt: &Attempt,
-    budget: Duration,
-) {
-    let identity = AttemptIdentity::of(attempt);
-    // The final probe uses only the reserved authority margin. An unavailable
-    // database never grants an unbounded continuation to an unverified attempt.
-    if sealed_within(context, attempt, budget).await == Some(true) {
-        context.registry.mark_terminal(&task_id, identity);
-    } else {
-        context.registry.revoke(&task_id, identity);
+    deadline: Instant,
+) -> Option<bool> {
+    let cycle = background_cycle_limit(&context.config);
+    loop {
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return None;
+        }
+        match context.background.try_lock() {
+            Ok(_admission) => {
+                let budget = remaining.min(cycle);
+                return match tokio::time::timeout(budget, context.queue.attempt_is_sealed(attempt))
+                    .await
+                {
+                    Ok(Ok(sealed)) => Some(sealed),
+                    Ok(Err(_)) | Err(_) => None,
+                };
+            }
+            Err(_) => {
+                // The heartbeat keeps its priority on the lock: this task
+                // waits without joining the queue of the lock and retries only
+                // while its own authority remains.
+                tokio::time::sleep(Duration::from_millis(5).min(remaining)).await;
+            }
+        }
     }
 }
 
@@ -796,24 +1031,46 @@ async fn cancellation_loop(context: Arc<RunContext>) {
             _ = context.shutdown.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        for (task_id, attempt, _) in context.registry.active_attempts() {
-            match context.queue.get(task_id).await {
-                Ok(Some(task)) => {
-                    let identity = AttemptIdentity::of(&attempt);
-                    if task.status() == crate::model::TaskStatus::CancelRequested {
-                        context.registry.cancel(&task_id, identity);
-                    }
-                    // The pause signal is scoped to this attempt and the
-                    // generation it captured. A resume clears the signal, so a
-                    // stale pause never stops a resumed task.
-                    let pause_requested = task.pause_state() != TaskPauseState::Unpaused
-                        && task.pause_generation() > attempt.pause_generation();
-                    context
-                        .registry
-                        .set_pause_signal(&task_id, identity, pause_requested);
+        let active = context.registry.active_attempts();
+        if active.is_empty() {
+            continue;
+        }
+        let task_ids: Vec<TaskId> = active.iter().map(|(task_id, _, _)| *task_id).collect();
+        // The poll reads the tasks of the active attempts as bounded
+        // collections, one read per chunk of the collection. The poll shares
+        // the lock of the background traffic with the heartbeat, it skips its
+        // cycle when the heartbeat holds the lock.
+        for chunk in task_ids.chunks(MAX_TASK_COLLECTION_SIZE) {
+            let Ok(_background) = context.background.try_lock() else {
+                break;
+            };
+            let tasks = match tokio::time::timeout(
+                background_cycle_limit(&context.config),
+                context.queue.get(chunk),
+            )
+            .await
+            {
+                Ok(Ok(tasks)) => tasks,
+                Ok(Err(_)) | Err(_) => continue,
+            };
+            let tasks: HashMap<TaskId, Task> =
+                tasks.into_iter().map(|task| (task.id(), task)).collect();
+            for (task_id, attempt, _) in &active {
+                let Some(task) = tasks.get(task_id) else {
+                    continue;
+                };
+                let identity = AttemptIdentity::of(attempt);
+                if task.status() == crate::model::TaskStatus::CancelRequested {
+                    context.registry.cancel(task_id, identity);
                 }
-                Ok(None) => {}
-                Err(_) => {}
+                // The pause signal is scoped to this attempt and the
+                // generation it captured. A resume clears the signal, so a
+                // stale pause never stops a resumed task.
+                let pause_requested = task.pause_state() != TaskPauseState::Unpaused
+                    && task.pause_generation() > attempt.pause_generation();
+                context
+                    .registry
+                    .set_pause_signal(task_id, identity, pause_requested);
             }
         }
     }
@@ -828,7 +1085,18 @@ async fn recovery_loop(context: Arc<RunContext>) {
             _ = context.shutdown.cancelled() => return,
             _ = ticker.tick() => {}
         }
-        let _ = context.queue.recover_expired(RECOVERY_LIMIT).await;
+        // The recovery shares the lock of the background traffic with the
+        // heartbeat, it skips its cycle when the heartbeat holds the lock.
+        let Ok(_background) = context.background.try_lock() else {
+            continue;
+        };
+        let _ = tokio::time::timeout(
+            background_cycle_limit(&context.config),
+            context
+                .queue
+                .recover_expired(&RecoveryRequest::new(RECOVERY_LIMIT)),
+        )
+        .await;
     }
 }
 
@@ -1014,5 +1282,134 @@ mod tests {
         assert_eq!(registry.count_failure(&task_id, first_identity), 0);
         assert_eq!(registry.count_failure(&task_id, second_identity), 1);
         assert_eq!(registry.count_failure(&task_id, first_identity), 0);
+    }
+
+    #[test]
+    fn a_background_cycle_is_bounded_by_the_lease() {
+        let config = WorkerConfig {
+            lease_ttl: Duration::from_secs(3),
+            heartbeat_interval: Duration::from_millis(800),
+            ..WorkerConfig::default()
+        };
+        assert_eq!(background_cycle_limit(&config), Duration::from_millis(1500));
+
+        let config = WorkerConfig {
+            lease_ttl: Duration::from_secs(2),
+            heartbeat_interval: Duration::from_millis(300),
+            ..WorkerConfig::default()
+        };
+        assert_eq!(background_cycle_limit(&config), Duration::from_secs(1));
+
+        let config = WorkerConfig {
+            lease_ttl: Duration::from_secs(2),
+            heartbeat_interval: Duration::from_secs(3),
+            ..WorkerConfig::default()
+        };
+        assert_eq!(background_cycle_limit(&config), Duration::from_secs(3));
+    }
+
+    #[test]
+    fn the_permit_reservation_is_bounded_and_never_waits() {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .build()
+            .expect("the runtime must build");
+        runtime.block_on(async {
+            // A concurrency below the bound reserves every available permit.
+            let permits = Arc::new(tokio::sync::Semaphore::new(3));
+            let first = permits.clone().acquire_owned().await.expect("a permit");
+            let reserved = reserve_permits(&permits, first).await;
+            assert_eq!(reserved.len(), 3);
+            assert_eq!(permits.available_permits(), 0);
+            drop(reserved);
+            assert_eq!(permits.available_permits(), 3);
+
+            // A concurrency above the collection bound reserves exactly the
+            // bound and leaves the rest available.
+            let permits = Arc::new(tokio::sync::Semaphore::new(600));
+            let first = permits.clone().acquire_owned().await.expect("a permit");
+            let reserved = reserve_permits(&permits, first).await;
+            assert_eq!(reserved.len(), MAX_TASK_COLLECTION_SIZE);
+            assert_eq!(permits.available_permits(), 600 - MAX_TASK_COLLECTION_SIZE);
+            drop(reserved);
+
+            // A single available permit is reserved without waiting for more.
+            let permits = Arc::new(tokio::sync::Semaphore::new(1));
+            let first = permits.clone().acquire_owned().await.expect("a permit");
+            let reserved = reserve_permits(&permits, first).await;
+            assert_eq!(reserved.len(), 1);
+        });
+    }
+
+    #[test]
+    fn an_expired_attempt_is_revoked_without_a_seal_check() {
+        let now = Instant::now();
+        let deadline = now - Duration::from_millis(1);
+        let budget = 3;
+        // An expired attempt is revoked at once, also when its seal would tell
+        // more and also when a sibling would have a later deadline.
+        assert!(matches!(
+            renewal_action(
+                Some(&Err(Error::LeaseLost {
+                    task_id: Uuid::nil(),
+                })),
+                true,
+                0,
+                budget,
+                now,
+                deadline,
+            ),
+            RenewalAction::Revoke
+        ));
+        assert!(matches!(
+            renewal_action(
+                Some(&Err(Error::Migration("stalled".to_owned()))),
+                true,
+                9,
+                budget,
+                now,
+                deadline,
+            ),
+            RenewalAction::Revoke
+        ));
+    }
+
+    #[test]
+    fn a_seal_check_keeps_the_absolute_boundary_of_its_attempt() {
+        let now = Instant::now();
+        let later = now + Duration::from_secs(2);
+        let budget = 3;
+
+        // A lost lease within the authority keeps its own boundary.
+        let check = renewal_action(
+            Some(&Err(Error::LeaseLost {
+                task_id: Uuid::nil(),
+            })),
+            false,
+            0,
+            budget,
+            now,
+            later,
+        );
+        assert!(matches!(check, RenewalAction::Check(deadline) if deadline == later));
+
+        // An exhausted failure budget keeps the boundary as well, so an
+        // earlier sibling is never delayed by a later one.
+        let check = renewal_action(None, false, budget + 1, budget, now, later);
+        assert!(matches!(check, RenewalAction::Check(deadline) if deadline == later));
+
+        // A failed attempt within its budget keeps its handler.
+        assert!(matches!(
+            renewal_action(None, false, budget, budget, now, later),
+            RenewalAction::Keep
+        ));
+
+        // A successful renewal carries the conservative boundary that was
+        // stamped before the queue call, never the time after the response.
+        let conservative = now + Duration::from_millis(900);
+        let renewed = Ok(OffsetDateTime::UNIX_EPOCH);
+        assert!(matches!(
+            renewal_action(Some(&renewed), false, 0, budget, conservative, later),
+            RenewalAction::Extend(boundary) if boundary == conservative
+        ));
     }
 }
