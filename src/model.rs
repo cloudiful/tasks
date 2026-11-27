@@ -1088,6 +1088,195 @@ impl EnqueueOutcome {
     }
 }
 
+/// A request to retry one failed task with a larger budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RetryRequest {
+    task_id: TaskId,
+    additional_attempts: u32,
+}
+
+impl RetryRequest {
+    /// Builds a retry request.
+    pub fn new(task_id: TaskId, additional_attempts: u32) -> Self {
+        Self {
+            task_id,
+            additional_attempts,
+        }
+    }
+
+    /// The task of the request.
+    pub fn task_id(&self) -> TaskId {
+        self.task_id
+    }
+
+    /// The number of attempts the request grants in addition to the attempts
+    /// that already ran.
+    pub fn additional_attempts(&self) -> u32 {
+        self.additional_attempts
+    }
+}
+
+/// A request to claim ready tasks of the queue.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ClaimRequest<'a> {
+    worker_id: &'a str,
+    limit: u32,
+    task_ids: Option<&'a [TaskId]>,
+}
+
+impl<'a> ClaimRequest<'a> {
+    /// Builds a claim request for the ready tasks of the queue.
+    pub fn new(worker_id: &'a str, limit: u32) -> Self {
+        Self {
+            worker_id,
+            limit,
+            task_ids: None,
+        }
+    }
+
+    /// Restricts the claim to the given tasks.
+    ///
+    /// The claim never falls back to another task of the queue. An empty set
+    /// claims nothing.
+    pub fn with_task_ids(mut self, task_ids: &'a [TaskId]) -> Self {
+        self.task_ids = Some(task_ids);
+        self
+    }
+
+    /// The identity of the worker that claims the tasks.
+    pub fn worker_id(&self) -> &str {
+        self.worker_id
+    }
+
+    /// The largest number of tasks the request may claim.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// The tasks the claim is restricted to.
+    pub fn task_ids(&self) -> Option<&'a [TaskId]> {
+        self.task_ids
+    }
+}
+
+/// A request to complete one attempt.
+///
+/// The request borrows the attempt it completes and carries the result of the
+/// work. The result is the opaque data of the caller, the library never
+/// interprets it.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Completion<'a> {
+    attempt: &'a Attempt,
+    result: Option<Value>,
+}
+
+impl<'a> Completion<'a> {
+    /// Builds a completion request for an attempt.
+    pub fn new(attempt: &'a Attempt, result: Option<Value>) -> Self {
+        Self { attempt, result }
+    }
+
+    /// The attempt that is completed.
+    pub fn attempt(&self) -> &'a Attempt {
+        self.attempt
+    }
+
+    /// The result of the completed work.
+    pub fn result(&self) -> Option<&Value> {
+        self.result.as_ref()
+    }
+}
+
+/// A request to fail one attempt.
+///
+/// The request borrows the attempt it fails and the failure that describes
+/// the outcome of the work.
+#[derive(Debug, Clone, PartialEq)]
+pub struct FailureReport<'a> {
+    attempt: &'a Attempt,
+    failure: &'a Failure,
+}
+
+impl<'a> FailureReport<'a> {
+    /// Builds a failure report for an attempt.
+    pub fn new(attempt: &'a Attempt, failure: &'a Failure) -> Self {
+        Self { attempt, failure }
+    }
+
+    /// The attempt that is failed.
+    pub fn attempt(&self) -> &'a Attempt {
+        self.attempt
+    }
+
+    /// The failure of the attempt.
+    pub fn failure(&self) -> &'a Failure {
+        self.failure
+    }
+}
+
+/// A request to report the progress of one attempt.
+///
+/// The request borrows the attempt it reports for and the progress it
+/// publishes.
+#[derive(Debug, Clone, PartialEq)]
+pub struct ProgressReport<'a> {
+    attempt: &'a Attempt,
+    report: &'a ProgressUpdate,
+}
+
+impl<'a> ProgressReport<'a> {
+    /// Builds a progress report for an attempt.
+    pub fn new(attempt: &'a Attempt, report: &'a ProgressUpdate) -> Self {
+        Self { attempt, report }
+    }
+
+    /// The attempt that reports the progress.
+    pub fn attempt(&self) -> &'a Attempt {
+        self.attempt
+    }
+
+    /// The progress of the attempt.
+    pub fn report(&self) -> &'a ProgressUpdate {
+        self.report
+    }
+}
+
+/// A request to seal the attempts whose lease expired.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct RecoveryRequest<'a> {
+    limit: u32,
+    task_ids: Option<&'a [TaskId]>,
+}
+
+impl<'a> RecoveryRequest<'a> {
+    /// Builds a recovery request for the expired attempts of the queue.
+    pub fn new(limit: u32) -> Self {
+        Self {
+            limit,
+            task_ids: None,
+        }
+    }
+
+    /// Restricts the recovery to the given tasks.
+    ///
+    /// The recovery never falls back to another task of the queue. An empty
+    /// set recovers nothing.
+    pub fn with_task_ids(mut self, task_ids: &'a [TaskId]) -> Self {
+        self.task_ids = Some(task_ids);
+        self
+    }
+
+    /// The largest number of attempts the request may seal.
+    pub fn limit(&self) -> u32 {
+        self.limit
+    }
+
+    /// The tasks the recovery is restricted to.
+    pub fn task_ids(&self) -> Option<&'a [TaskId]> {
+        self.task_ids
+    }
+}
+
 /// The position of a task in a listing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ListCursor {
@@ -1370,6 +1559,86 @@ mod tests {
             !attempt.is_owned_by("worker-b"),
             "an attempt belongs to its worker only"
         );
+    }
+
+    #[test]
+    fn a_completion_carries_its_attempt_and_its_result() {
+        let attempt = Attempt {
+            id: AttemptId::new(),
+            task_id: TaskId::new(),
+            attempt_number: 1,
+            worker_id: "worker-a".to_owned(),
+            fencing_token: FencingToken::new(),
+            status: AttemptStatus::Running,
+            lease_expires_at: Some(OffsetDateTime::UNIX_EPOCH),
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            finished_at: None,
+            error: None,
+            progress: None,
+            progress_updated_at: None,
+            pause_generation: 0,
+            paused_at: None,
+        };
+        let result = serde_json::json!({"ok": true});
+        let completion = Completion::new(&attempt, Some(result.clone()));
+
+        assert_eq!(completion.attempt().id(), attempt.id());
+        assert_eq!(completion.result(), Some(&result));
+        assert_eq!(Completion::new(&attempt, None).result(), None);
+    }
+
+    #[test]
+    fn a_failure_report_carries_its_attempt_and_its_failure() {
+        let attempt = Attempt {
+            id: AttemptId::new(),
+            task_id: TaskId::new(),
+            attempt_number: 1,
+            worker_id: "worker-a".to_owned(),
+            fencing_token: FencingToken::new(),
+            status: AttemptStatus::Running,
+            lease_expires_at: Some(OffsetDateTime::UNIX_EPOCH),
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            finished_at: None,
+            error: None,
+            progress: None,
+            progress_updated_at: None,
+            pause_generation: 0,
+            paused_at: None,
+        };
+        let failure = Failure::permanent(Some(serde_json::json!({"reason": "boom"})));
+        let report = FailureReport::new(&attempt, &failure);
+
+        assert_eq!(report.attempt().id(), attempt.id());
+        assert!(!report.failure().is_retryable());
+        assert_eq!(
+            report.failure().error(),
+            Some(&serde_json::json!({"reason": "boom"}))
+        );
+    }
+
+    #[test]
+    fn a_progress_report_carries_its_attempt_and_its_report() {
+        let attempt = Attempt {
+            id: AttemptId::new(),
+            task_id: TaskId::new(),
+            attempt_number: 1,
+            worker_id: "worker-a".to_owned(),
+            fencing_token: FencingToken::new(),
+            status: AttemptStatus::Running,
+            lease_expires_at: Some(OffsetDateTime::UNIX_EPOCH),
+            started_at: OffsetDateTime::UNIX_EPOCH,
+            finished_at: None,
+            error: None,
+            progress: None,
+            progress_updated_at: None,
+            pause_generation: 0,
+            paused_at: None,
+        };
+        let update = ProgressUpdate::new("import");
+        let report = ProgressReport::new(&attempt, &update);
+
+        assert_eq!(report.attempt().id(), attempt.id());
+        assert_eq!(report.report().stage(), "import");
     }
 
     #[test]

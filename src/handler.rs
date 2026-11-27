@@ -12,7 +12,7 @@ use serde_json::Value;
 use tokio_util::sync::CancellationToken;
 
 use crate::error::{Error, Result};
-use crate::model::{Attempt, Failure, ProgressUpdate, TaskId, TaskKind};
+use crate::model::{Attempt, Failure, ProgressReport, ProgressUpdate, TaskId, TaskKind};
 use crate::queue::Queue;
 
 /// The outcome of a handler.
@@ -180,13 +180,18 @@ impl TaskContext {
     /// the attempt is asked to stop.
     pub async fn progress(&self, report: &ProgressUpdate) -> Result<()> {
         report.validate()?;
-        match self.queue.report_progress(&self.attempt, report).await {
-            Ok(()) => Ok(()),
-            Err(error @ Error::LeaseLost { .. }) => {
+        let outcomes = self
+            .queue
+            .report_progress(&[ProgressReport::new(&self.attempt, report)])
+            .await?;
+        match outcomes.into_iter().next() {
+            Some(Ok(())) => Ok(()),
+            Some(Err(error @ Error::LeaseLost { .. })) => {
                 self.cancel.cancel();
                 Err(error)
             }
-            Err(error) => Err(error),
+            Some(Err(error)) => Err(error),
+            None => Ok(()),
         }
     }
 }

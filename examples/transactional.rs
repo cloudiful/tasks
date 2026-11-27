@@ -53,7 +53,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     queue
         .enqueue_in(
             &mut transaction,
-            EnqueueRequest::new(TaskKind::new("sync")?, json!({"order": order_id})),
+            &[EnqueueRequest::new(
+                TaskKind::new("sync")?,
+                json!({"order": order_id}),
+            )],
         )
         .await?;
     transaction.commit().await?;
@@ -71,7 +74,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     queue
         .enqueue_in(
             &mut sqlx_transaction,
-            EnqueueRequest::new(TaskKind::new("sync")?, json!({"order": sqlx_order_id})),
+            &[EnqueueRequest::new(
+                TaskKind::new("sync")?,
+                json!({"order": sqlx_order_id}),
+            )],
         )
         .await?;
     sqlx_transaction.commit().await?;
@@ -87,10 +93,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     queue
         .enqueue_in(
             &mut sqlx_transaction,
-            EnqueueRequest::new(
+            &[EnqueueRequest::new(
                 TaskKind::new("sync")?,
                 json!({"order": rolled_back_order_id}),
-            ),
+            )],
         )
         .await?;
     sqlx_transaction.rollback().await?;

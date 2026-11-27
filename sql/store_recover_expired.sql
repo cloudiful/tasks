@@ -1,3 +1,7 @@
+-- Seals the attempts whose lease expired and schedules their tasks again.
+--
+-- An optional set of identifiers restricts the pass to those tasks, the pass
+-- never falls back to another task of the queue.
 WITH expired AS (
     SELECT
         t.id AS task_id,
@@ -15,7 +19,7 @@ WITH expired AS (
         AND a.status = 'running'
         AND a.lease_expires_at <= clock_timestamp()
     WHERE t.namespace = $1 AND t.queue = $2
-      AND ($4::uuid IS NULL OR t.id = $4)
+      AND ($4::uuid[] IS NULL OR t.id = ANY($4::uuid[]))
     ORDER BY a.lease_expires_at, a.id
     FOR UPDATE OF t, a SKIP LOCKED
     LIMIT $3
