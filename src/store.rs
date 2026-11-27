@@ -59,6 +59,8 @@ const RELEASE: &str = include_str!("../sql/store_release.sql");
 const ATTEMPT_RELEASED: &str = include_str!("../sql/store_attempt_released.sql");
 const RECOVER_EXPIRED: &str = include_str!("../sql/store_recover_expired.sql");
 const DELETE_TERMINAL: &str = include_str!("../sql/store_delete_terminal.sql");
+const LOCK_DELETE_TASK_IDS: &str = include_str!("../sql/store_lock_delete_task_ids.sql");
+const DELETE_TASKS_BY_IDS: &str = include_str!("../sql/store_delete_tasks_by_ids.sql");
 const PRUNE_TERMINAL: &str = include_str!("../sql/store_prune_terminal.sql");
 
 /// Checks that a connection belongs to the schema instance of the queue.
@@ -851,6 +853,81 @@ pub(crate) async fn delete_task<C: ConnectionTrait>(
     Ok(result.rows_affected() == 1)
 }
 
+/// Deletes a batch of terminal tasks of the queue by their identifiers.
+///
+/// The present and scoped tasks of the batch are locked in identifier order
+/// and their status is read, so a concurrent retry or claim either completes
+/// before the check or waits for the deletion. An active task of the scope
+/// refuses the whole batch and nothing is deleted. A task that is absent or
+/// out of scope is omitted.
+///
+/// The result holds the identifiers of the deleted tasks, sorted.
+pub(crate) async fn delete_tasks_by_ids<C: ConnectionTrait>(
+    connection: &C,
+    namespace: &Namespace,
+    queue: &QueueName,
+    task_ids: &[Uuid],
+) -> Result<Vec<TaskId>> {
+    if task_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let locked = connection
+        .query_all_raw(sql::statement(
+            LOCK_DELETE_TASK_IDS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(task_ids),
+            ],
+        ))
+        .await?;
+    let mut locked_rows = Vec::with_capacity(locked.len());
+    for row in &locked {
+        let id = row.try_get_by::<Uuid, usize>(0)?;
+        let status = row.try_get_by::<String, usize>(1)?;
+        locked_rows.push((id, status));
+    }
+    if let Some((task_id, status)) = offending_task(&locked_rows)? {
+        return Err(Error::InvalidTaskState {
+            task_id,
+            status,
+            action: "deleted",
+        });
+    }
+    let locked_ids: Vec<Uuid> = locked_rows.into_iter().map(|(id, _)| id).collect();
+    if locked_ids.is_empty() {
+        return Ok(Vec::new());
+    }
+    let deleted = connection
+        .query_all_raw(sql::statement(
+            DELETE_TASKS_BY_IDS,
+            vec![
+                namespace.as_str().into(),
+                queue.as_str().into(),
+                uuid_array(&locked_ids),
+            ],
+        ))
+        .await?;
+    let mut deleted_ids: Vec<Uuid> = Vec::with_capacity(deleted.len());
+    for row in &deleted {
+        deleted_ids.push(row.try_get_by::<Uuid, usize>(0)?);
+    }
+    deleted_ids.sort();
+    Ok(deleted_ids.into_iter().map(TaskId::from_uuid).collect())
+}
+
+/// Reports the first active task of a locked batch.
+///
+/// The rows arrive in identifier order, so the reported task is deterministic.
+fn offending_task(locked_rows: &[(Uuid, String)]) -> Result<Option<(Uuid, String)>> {
+    for (id, status) in locked_rows {
+        if !TaskStatus::from_db(status)?.is_terminal() {
+            return Ok(Some((*id, status.clone())));
+        }
+    }
+    Ok(None)
+}
+
 /// Deletes a bounded batch of old terminal tasks, globally oldest first.
 ///
 /// Every optional age is a microsecond cutoff before the clock of the
@@ -1235,5 +1312,34 @@ where
     match connection.query_one_raw(statement).await? {
         Some(row) => Ok(Some(row.try_get_by::<T, usize>(0)?)),
         None => Ok(None),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn an_active_task_of_a_locked_batch_is_reported_deterministically() {
+        let first = Uuid::from_u128(1);
+        let second = Uuid::from_u128(2);
+
+        assert_eq!(
+            offending_task(&[
+                (first, "succeeded".to_owned()),
+                (second, "failed".to_owned()),
+            ])
+            .unwrap(),
+            None
+        );
+        assert_eq!(
+            offending_task(&[
+                (first, "succeeded".to_owned()),
+                (second, "running".to_owned()),
+            ])
+            .unwrap(),
+            Some((second, "running".to_owned()))
+        );
+        assert!(offending_task(&[(first, "unknown".to_owned())]).is_err());
     }
 }

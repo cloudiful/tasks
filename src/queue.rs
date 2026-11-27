@@ -962,6 +962,60 @@ impl Queue {
         self.delete_on(transaction.connection(), task_id).await
     }
 
+    /// Deletes a bounded batch of terminal tasks of the queue by identifier.
+    ///
+    /// Only the tasks whose status is succeeded, failed or cancelled are
+    /// deleted. A task of the queue that is still active refuses the whole
+    /// batch with [`Error::InvalidTaskState`], and no task of the batch is
+    /// deleted then. A task that is absent or belongs to another namespace or
+    /// another queue is omitted, so a repeated deletion is harmless.
+    ///
+    /// The present tasks of the batch are locked in identifier order before
+    /// their status is read, so a concurrent retry or claim either completes
+    /// before the check or waits for the deletion. The attempt history of a
+    /// deleted task is removed by the foreign key cascade.
+    ///
+    /// The batch holds at most [`MAX_TASK_BATCH_SIZE`] identifiers, duplicates
+    /// are deleted once and the result holds the identifiers of the deleted
+    /// tasks, sorted.
+    ///
+    /// The deletion is permanent: the payload, the result and the attempt
+    /// history disappear, a deleted failure cannot be retried and its
+    /// idempotency key becomes free for a later enqueue.
+    pub async fn delete_many(&self, task_ids: &[TaskId]) -> Result<Vec<TaskId>> {
+        let task_ids = validate_task_ids(task_ids)?;
+        let transaction = self.db.begin().await?;
+        let outcome = self.delete_many_on(&transaction, &task_ids).await;
+        match outcome {
+            Ok(deleted) => {
+                transaction.commit().await?;
+                Ok(deleted)
+            }
+            Err(error) => {
+                transaction.rollback().await.ok();
+                Err(error)
+            }
+        }
+    }
+
+    /// Deletes a bounded batch of terminal tasks in the transaction of the
+    /// caller.
+    ///
+    /// The deletion is only durable when the caller commits the transaction.
+    /// The transaction must belong to the schema instance of this queue,
+    /// otherwise the call is refused. The scope, the status and the bounds are
+    /// the same as [`Queue::delete_many`].
+    pub async fn delete_many_in(
+        &self,
+        transaction: impl Into<TaskTransaction<'_>>,
+        task_ids: &[TaskId],
+    ) -> Result<Vec<TaskId>> {
+        let task_ids = validate_task_ids(task_ids)?;
+        let transaction = transaction.into();
+        self.delete_many_on(transaction.connection(), &task_ids)
+            .await
+    }
+
     /// Deletes a bounded batch of old terminal tasks of one status.
     ///
     /// The status must be succeeded, failed or cancelled. A task is eligible
@@ -1247,6 +1301,18 @@ impl Queue {
     async fn delete_on<C: ConnectionTrait>(&self, connection: &C, task_id: TaskId) -> Result<bool> {
         self.verify_instance(connection).await?;
         store::delete_task(connection, &self.namespace, &self.queue, task_id).await
+    }
+
+    async fn delete_many_on<C: ConnectionTrait>(
+        &self,
+        connection: &C,
+        task_ids: &[Uuid],
+    ) -> Result<Vec<TaskId>> {
+        self.verify_instance(connection).await?;
+        if task_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        store::delete_tasks_by_ids(connection, &self.namespace, &self.queue, task_ids).await
     }
 
     async fn prune_terminal_on<C: ConnectionTrait>(
